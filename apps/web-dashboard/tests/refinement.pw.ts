@@ -23,7 +23,7 @@ test('UI harness: login validates on blur and correction, accepts short existing
   await page.route('**/api/auth/login',r=>{posts++;return r.fulfill({status:401,json:{error:{code:'INVALID_CREDENTIALS',message:'E-mail ou senha inválidos.'}}});});
   await page.goto('/login');const submit=page.getByRole('button',{name:'Entrar',exact:true});await expect(submit).toBeDisabled();
   const email=page.getByLabel('E-mail'), password=page.getByLabel('Senha');await email.fill('invalid');await password.focus();await expect(email).toHaveAttribute('aria-invalid','true');
-  await expect(page.getByText('Informe um e-mail válido, com até 254 caracteres.')).toBeVisible();
+  await expect(page.getByText('Informe um e-mail válido.')).toBeVisible();
   await password.fill('x');await email.fill('ui@example.invalid');await expect(email).not.toHaveAttribute('aria-invalid','true');await expect(submit).toBeEnabled();
   await password.press('Enter');await expect(page.getByText('E-mail ou senha inválidos. Confira os dados e tente novamente.')).toBeVisible();await expect(password).toHaveValue('x');await expect(submit).toBeEnabled();expect(posts).toBe(1);
   await page.evaluate(()=>{const callbacks=(window as unknown as {presentationChallenge:Record<string,()=>void>}).presentationChallenge;callbacks['expired-callback']!();});
@@ -31,9 +31,23 @@ test('UI harness: login validates on blur and correction, accepts short existing
 });
 test('UI harness: registration validates whitespace name and minimum password while autofill events update submit', async ({page})=>{
   await challengeHarness(page);await page.route('**/api/auth/session',r=>r.fulfill({status:401,json:{error:{code:'UNAUTHENTICATED',message:'absent'}}}));
-  await page.goto('/register');const submit=page.getByRole('button',{name:'Criar conta',exact:true});await page.getByLabel('Seu nome').fill('   ');await page.getByLabel('E-mail').focus();await expect(page.getByLabel('Seu nome')).toHaveAttribute('aria-invalid','true');
-  await page.getByLabel('Seu nome').fill('Conta sintética');await page.getByLabel('E-mail').fill('ui@example.invalid');await page.getByLabel('Senha').fill('short');await page.getByLabel('E-mail').focus();await expect(page.getByLabel('Senha')).toHaveAttribute('aria-invalid','true');await expect(submit).toBeDisabled();
+  await page.setViewportSize({width:1366,height:768});
+  await page.goto('/register');const submit=page.getByRole('button',{name:'Criar conta',exact:true});
+  await expect(page.getByText('Use de 12 a 128 caracteres.')).toBeVisible();
+  await page.getByLabel('Seu nome').fill('   ');await page.getByLabel('E-mail').focus();await expect(page.getByLabel('Seu nome')).toHaveAttribute('aria-invalid','true');
+  await expect(page.getByText('Informe seu nome.')).toBeVisible();
+  await page.getByLabel('Senha').fill('short');await page.getByLabel('E-mail').focus();await expect(page.getByLabel('Senha')).toHaveAttribute('aria-invalid','true');
+  await expect(page.getByText('Use pelo menos 12 caracteres.')).toBeVisible();
+  await expect(page.getByText('Use de 12 a 128 caracteres.')).toHaveCount(0);
+  await expect(page.getByText('Informe seu e-mail.')).toBeVisible();
+  expect(await page.evaluate(()=>({docScroll:document.documentElement.scrollHeight<=document.documentElement.clientHeight,paneScroll:(() => { const p=document.querySelector('.auth-pane')!; return p.scrollHeight<=p.clientHeight+1; })()}))).toEqual({docScroll:true,paneScroll:true});
+  await page.setViewportSize({width:1280,height:580});
+  expect(await page.evaluate(()=>({docScroll:document.documentElement.scrollHeight<=document.documentElement.clientHeight,introH:Math.round(document.querySelector('.auth-intro')!.getBoundingClientRect().height)}))).toEqual({docScroll:true,introH:580});
+  expect((await new AxeBuilder({page}).analyze()).violations).toEqual([]);
+  await page.setViewportSize({width:1366,height:768});
+  await page.getByLabel('Seu nome').fill('Conta sintética');await page.getByLabel('E-mail').fill('ui@example.invalid');await expect(submit).toBeDisabled();
   await page.getByLabel('Senha').evaluate((input:HTMLInputElement)=>{input.value='synthetic-pass-12';input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));});await expect(submit).toBeEnabled();
+  await expect(page.getByText('Use de 12 a 128 caracteres.')).toBeVisible();
   expect((await new AxeBuilder({page}).analyze()).violations).toEqual([]);
 });
 test('UI harness: shop radio cards, validation, pending, failure preservation, focus trap and return',async({page})=>{
