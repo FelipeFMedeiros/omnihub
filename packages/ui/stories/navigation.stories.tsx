@@ -13,3 +13,8 @@ function NavigationDemo() {
 const meta = { title: 'Navegação/Shell, abas e paginação', id: 'navegacao' } satisfies Meta;
 export default meta;
 export const Estrutura: StoryObj<typeof meta> = { name: 'Estrutura interativa', render: () => <NavigationDemo /> };
+function IndependentPagination() {
+  const [products, setProducts] = useState(0), [mappings, setMappings] = useState(0);
+  return <DocPage category="Navegação" title="Listas com navegação independente" lead="Dados ilustrativos. Nomeie cada navegação para distinguir as listas com leitor de tela."><Card title="Produtos ilustrativos"><Pagination navigationLabel="Paginação de produtos" label={`Conjunto ${products + 1}`} hasPrevious={products > 0} hasNext={products < 2} onPrevious={() => setProducts(p => p - 1)} onNext={() => setProducts(p => p + 1)} /></Card><Card title="Vínculos ilustrativos"><Pagination navigationLabel="Paginação de vínculos" label={`Conjunto ${mappings + 1}`} hasPrevious={mappings > 0} hasNext={mappings < 2} onPrevious={() => setMappings(p => p - 1)} onNext={() => setMappings(p => p + 1)} /></Card></DocPage>;
+}
+export const PaginacoesIndependentes: StoryObj<typeof meta> = { name: 'Paginações independentes', render: () => <IndependentPagination /> };

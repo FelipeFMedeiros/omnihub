@@ -3,7 +3,8 @@
 O [design system](packages/ui/README.md) está disponível no catálogo interativo
 em **http://localhost:6006**, com `bun run dev:ui`. Inclui temas claro/escuro,
 fundamentos da marca, componentes e padrões responsivos. A TASK-009 entrega
-essa base visual; a TASK-006 integrará o dashboard aos contratos reais da API.
+essa base visual. A implementação local da [TASK-006](docs/integrations/task-006.md)
+conecta o dashboard aos contratos reais, aguardando QA independente e revisão do autor.
 
 Hub omnichannel com Representação Intermediária (IR), desenvolvido como PoC do TCC.
 As TASK-001 e TASK-002 entregam os contratos canônicos com TypeBox, persistência
@@ -20,8 +21,8 @@ o legado permanece fechado, sem dono e sem herança no cadastro. TASK-014 acresc
 confirmação pela sessão, credenciais criptografadas, simulação local e seleção de
 ERP permitido. A TASK-014 foi aprovada pelo QA independente com 279 testes,
 zero falhas/skips, tipagem e migrações verificadas em bancos isolados.
-Interface operacional, ARIMA e os demais canais
-entram nas próximas tarefas.
+O [dashboard conectado](apps/web-dashboard/README.md) oferece conta, Conexões,
+Visão geral, Estoque e Inspetor. ARIMA e os demais canais permanecem futuros.
 
 Pré-requisitos desta etapa: **Bun 1.4+**, **Docker** e **Docker Compose**.
 TypeScript fica na série **5.9**, Drizzle ORM na **0.45** e Drizzle Kit na **0.31**.
@@ -31,6 +32,7 @@ O lockfile único é `bun.lock`, formato textual padrão do [Bun](https://bun.co
 ```text
 apps/hub-api/              Elysia: estoque, ledger, saúde e OpenAPI (porta 3000)
 apps/mock-erp/             ERP em memória: faturamento, reposição e caos (porta 3002)
+apps/web-dashboard/        React 19: operação autenticada e inspetor IR (porta 5173)
 packages/canonical-ir/     Interfaces, schemas TypeBox e validação semântica
 packages/database/         Client, schema, migration, seed e testes de integração
 packages/marketplace-adapters/ Parser Mercado Livre, schemas, OAuth e leitura oficial
@@ -286,9 +288,9 @@ credenciais: `bun test packages/marketplace-adapters/tests`.
 | `bun run dev:all` | Iniciar os workspaces que possuírem script `dev` |
 
 O watch da API roda a partir da raiz e acompanha também os pacotes compartilhados.
-O script do dashboard depende da TASK-006. O `.env.example` separa configurações
-atuais das futuras. O pipeline usa `MOCK_ERP_*` e os tokens locais; JWT/Turnstile
-serão configurados na TASK-005. Shopee será simulada localmente, sem chave oficial.
+O dashboard usa apenas a origem pública do Hub e a sitekey Turnstile em seu
+`.env.example`. O pipeline usa `MOCK_ERP_*`; sessão JWT/Turnstile e CSRF estão
+implementados no backend. Shopee será simulada localmente, sem chave oficial.
 O catálogo de UI não precisa de `.env`. Para Mercado Livre, o redirect é uma URL
 de retorno cadastrada por você, o vendedor é o ID de um usuário de teste criado
 pelo fluxo oficial e o refresh é obtido no OAuth, não copiado do DevCenter/MCP.

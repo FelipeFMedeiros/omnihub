@@ -1,6 +1,6 @@
 import { requireConnection, requireDestination, requireWorkspace, type WorkspaceContext } from './context';
 import { canonicalOrders, erpAttempts, erpDispatches, pipelineJobs, products, spokeMappings, type Database } from '@omnihub/database';
-import { inspectCanonicalSnapshot, inspectErpSnapshot, inspectRawSnapshot } from '@omnihub/marketplace-adapters';
+import { inspectCanonicalSnapshot, inspectErpSnapshot, inspectRawSnapshot, inspectTransformations } from '@omnihub/marketplace-adapters';
 import { createHash } from 'node:crypto';
 import { and, asc, desc, eq, gte, inArray, lte } from 'drizzle-orm';
 import { HubError } from '../errors';
@@ -25,10 +25,13 @@ export class OperationsService {
     if (!job) throw new HubError(404, 'PROCESSING_NOT_FOUND', 'Processamento não encontrado.');
     const attempts = job.orderId ? await this.db.select().from(erpAttempts).where(and(eq(erpAttempts.workspaceId, this.context.workspaceId), eq(erpAttempts.orderId, job.orderId))).orderBy(asc(erpAttempts.ordinal)) : [];
     const [dispatch] = job.orderId ? await this.db.select().from(erpDispatches).where(and(eq(erpDispatches.workspaceId, this.context.workspaceId), eq(erpDispatches.orderId, job.orderId))) : [];
+    const [order] = job.orderId ? await this.db.select({ status: canonicalOrders.status }).from(canonicalOrders).where(and(eq(canonicalOrders.workspaceId, this.context.workspaceId), eq(canonicalOrders.id, job.orderId))) : [];
     return { processingId: job.id, connectionId: job.connectionId, orderId: job.orderId, source: job.source, transportMode: job.transportMode, state: job.state, outcome: job.outcome, errorCode: job.errorCode,
       createdAt: job.createdAt.toISOString(), finishedAt: job.finishedAt?.toISOString() ?? null,
       snapshots: { raw: inspectRawSnapshot(job.source, job.rawSnapshot), canonical: inspectCanonicalSnapshot(job.canonicalSnapshot), erp: inspectErpSnapshot(job.erpSnapshot) },
       timingsMs: job.timings, dispatchState: dispatch?.state ?? 'NOT_STARTED',
+      reservationState: !order ? 'NONE' : order.status === 'CANCELLED' ? 'RELEASED' : ['INVOICED', 'SHIPPED', 'DELIVERED'].includes(order.status) ? 'CONSUMED' : 'ACTIVE',
+      transformations: inspectTransformations(job.source, job.canonicalSnapshot, job.erpSnapshot),
       attempts: attempts.map(a => ({ ordinal: a.ordinal, httpStatus: a.httpStatus, outcome: a.outcome, durationMs: a.durationMs, startedAt: a.startedAt.toISOString(), finishedAt: a.finishedAt?.toISOString() ?? null })),
       redacted: true, timingScope: 'parseMs includes adapter output validation; validationMs is the independent IR gate; erpMs includes HTTP/backoff/local confirmation',
     };

@@ -1,0 +1,5 @@
+{
+  "extends": "../../packages/tsconfig/base.json",
+  "compilerOptions": { "jsx": "react-jsx", "lib": ["ES2022", "DOM", "DOM.Iterable"], "types": ["vite/client", "bun"], "noEmit": true },
+  "include": ["src", "vite.config.ts", "playwright.config.ts", "tests"]
+}

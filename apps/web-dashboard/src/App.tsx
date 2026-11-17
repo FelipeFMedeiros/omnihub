@@ -1,0 +1,29 @@
+import { useEffect, useRef, useState } from 'react';
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { Activity, Boxes, Cable, LogOut, Workflow } from 'lucide-react';
+import { Alert, AppShell, Button, ErrorState } from '@omnihub/ui';
+import { useSession } from './auth';
+import { errorText } from './api/client';
+import { Account } from './pages/Account';
+import { DashboardOverview } from './pages/DashboardOverview';
+import { InventoryControl } from './pages/InventoryControl';
+import { CompilerPipelineInspector } from './pages/CompilerPipelineInspector';
+import { Connections } from './pages/Connections';
+
+const items = [{ id: '/overview', label: 'Visão geral', icon: <Activity size={19} aria-hidden="true" /> }, { id: '/inventory', label: 'Estoque', icon: <Boxes size={19} aria-hidden="true" /> }, { id: '/inspector', label: 'Inspetor', icon: <Workflow size={19} aria-hidden="true" /> }, { id: '/connections', label: 'Conexões', icon: <Cable size={19} aria-hidden="true" /> }];
+export function App() {
+  const session = useSession(), location = useLocation(), navigate = useNavigate();
+  const [logoutError, setLogoutError] = useState<unknown>(), [busy, setBusy] = useState(false);
+  const previousPath = useRef(location.pathname);
+  useEffect(() => {
+    document.title = `${items.find(i => i.id === location.pathname)?.label ?? (location.pathname === '/register' ? 'Cadastro' : 'Entrar')} · Omnihub`;
+    if (previousPath.current !== location.pathname) { document.getElementById('oh-main-content')?.focus(); window.scrollTo(0, 0); previousPath.current = location.pathname; }
+  }, [location.pathname]);
+  if (session.loading) return <main className="center"><p role="status">Consultando sessão…</p></main>;
+  if (session.error) return <main className="center"><ErrorState title="Hub indisponível" description={errorText(session.error)} onRetry={session.refresh} /></main>;
+  if (!session.account) return <Routes><Route path="/login" element={<Account key="login" />} /><Route path="/register" element={<Account key="register" register />} /><Route path="*" element={<Navigate to="/login" replace state={{ next: location.pathname + location.search }} />} /></Routes>;
+  const logout = async () => { setBusy(true); setLogoutError(undefined); try { await session.logout(); } catch (e) { setLogoutError(e); } finally { setBusy(false); } };
+  return <AppShell items={items} activeItem={location.pathname} onNavigate={navigate} title="Central de operações"><div className="account-bar"><div><span className="oh-overline">Negócio</span><strong>{session.account.workspace.name}</strong><span className="muted">{session.account.user.name}</span></div><Button variant="ghost" loading={busy} onClick={logout}><LogOut size={17} aria-hidden="true" />Sair</Button></div>{logoutError != null && <Alert title="Saída não concluída" tone="danger">{errorText(logoutError)}</Alert>}
+    <Routes><Route path="/overview" element={<DashboardOverview />} /><Route path="/inventory" element={<InventoryControl />} /><Route path="/inspector" element={<CompilerPipelineInspector />} /><Route path="/connections" element={<Connections />} /><Route path="*" element={<Navigate to="/overview" replace />} /></Routes>
+  </AppShell>;
+}

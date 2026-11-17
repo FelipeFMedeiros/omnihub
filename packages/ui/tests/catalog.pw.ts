@@ -1,6 +1,15 @@
 import { expect, test, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 
+test('paginações independentes possuem landmarks distintos', async ({ page }) => {
+  await story(page, 'navegacao--paginacoes-independentes');
+  const products = page.getByRole('navigation', { name: 'Paginação de produtos', exact: true });
+  const mappings = page.getByRole('navigation', { name: 'Paginação de vínculos', exact: true });
+  await products.getByRole('button', { name: 'Próxima' }).click();
+  await expect(products).toContainText('Conjunto 2'); await expect(mappings).toContainText('Conjunto 1');
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+});
+
 async function story(page: Page, id: string, theme = 'light') {
   await page.goto(`/iframe.html?id=${id}&viewMode=story&globals=appearance:${theme}`);
   await expect(page.locator('#storybook-root')).not.toBeEmpty();

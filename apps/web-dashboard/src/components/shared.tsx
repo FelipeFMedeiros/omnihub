@@ -1,0 +1,51 @@
+import { useState, type ReactNode, type FormEvent } from 'react';
+import { Alert, Button, Dialog, EmptyState, ErrorState, Pagination, StatusBadge, useToast, type Tone } from '@omnihub/ui';
+import { RefreshCw } from 'lucide-react';
+import { errorText } from '../api/client';
+import { useSession } from '../auth';
+import { TurnstileWidget } from './TurnstileWidget';
+
+export const dateTime = (value: string | number | null | undefined) => value == null ? 'Sem registro' : new Date(value).toLocaleString('pt-BR');
+export const number = (value: number) => value.toLocaleString('pt-BR', { maximumFractionDigits: 2 });
+export const modeLabel = (mode: string) => mode === 'LOCAL_FIXTURE' ? 'Simulação local' : 'API oficial · usuário de teste';
+const labels: Record<string, string> = {
+  QUEUED: 'Na fila', PROCESSING: 'Processando', SUCCEEDED: 'Concluído', COMPLETED: 'Concluído', FAILED: 'Falhou', CREATED: 'Pedido criado', DUPLICATE: 'Duplicado',
+  CONNECTED: 'Vinculada', NOT_CONNECTED: 'Não conectada', REAUTH_REQUIRED: 'Reconectar', DISABLED: 'Desabilitada', ACTIVE: 'Ativa', ERROR: 'Erro',
+  AVAILABLE: 'Disponível na medição', UNAVAILABLE: 'Indisponível na medição', NOT_MEASURED: 'Sem medição', NOT_CONFIGURED: 'Sem medição configurada', NOT_IMPLEMENTED: 'Ainda indisponível',
+  CONFIRMED: 'Confirmado', EXHAUSTED: 'Tentativas esgotadas', NOT_STARTED: 'Não iniciado', PENDING: 'Pendente', STARTED: 'Aguardando autorização', EXCHANGING: 'Validando retorno', EXPIRED: 'Expirada',
+  CONSUMED: 'Consumida no faturamento', RELEASED: 'Liberada', NONE: 'Sem reserva', SALE: 'Reserva de venda', FULFILLMENT: 'Faturamento', CANCELLATION: 'Cancelamento', ERP_SYNC: 'Reposição ERP', MANUAL_ADJUST: 'Ajuste manual',
+  REJECTED: 'Rejeitado pelo negócio', CANCELLED: 'Cancelado', TEMPORARY_FAILURE: 'Falha transitória', PERMANENT_FAILURE: 'Falha permanente',
+};
+export const label = (value: string | null | undefined) => value ? labels[value] ?? value : 'Sem registro';
+export function Badge({ value, children }: { value: string | null | undefined; children?: ReactNode }) {
+  const tone: Tone = ['CONFIRMED', 'CONNECTED', 'AVAILABLE', 'SUCCEEDED', 'COMPLETED', 'CONSUMED'].includes(value ?? '') ? 'success' : ['FAILED', 'ERROR', 'UNAVAILABLE', 'EXHAUSTED'].includes(value ?? '') ? 'danger' : ['ACTIVE', 'QUEUED', 'PROCESSING', 'REAUTH_REQUIRED', 'PENDING', 'EXPIRED'].includes(value ?? '') ? 'warning' : 'neutral';
+  return <StatusBadge tone={tone}>{children ?? label(value)}</StatusBadge>;
+}
+export function PageTitle({ eyebrow, title, description, children }: { eyebrow: string; title: string; description: string; children?: ReactNode }) {
+  return <div className="page-heading"><div><p className="oh-overline">{eyebrow}</p><h1>{title}</h1><p className="muted">{description}</p></div>{children}</div>;
+}
+export function QueryState({ query, empty, children }: { query: { data?: unknown; busy: boolean; error?: unknown; stale: boolean; reload: () => void; updatedAt?: number }; empty?: boolean; children: ReactNode }) {
+  if (!query.data && query.busy) return <p role="status" aria-busy="true">Carregando dados do negócio…</p>;
+  if (!query.data && query.error) return <ErrorState title="Não foi possível carregar" description={errorText(query.error)} onRetry={query.reload} />;
+  return <>{query.error && <Alert title="Atualização não concluída" tone="danger" action={<Button variant="secondary" onClick={query.reload}>Tentar novamente</Button>}>{errorText(query.error)}</Alert>}{query.stale && <Alert title="Dados possivelmente desatualizados" tone="warning">Última consulta: {dateTime(query.updatedAt)}. Atualize para verificar o estado atual.</Alert>}{query.busy && <p role="status">Atualizando…</p>}{empty ? <EmptyState title="Ainda não há registros" description="Conecte uma loja e cadastre os vínculos dos anúncios com o catálogo canônico. Conectar uma loja não importa produtos nem estoque." /> : children}</>;
+}
+export function Refresh({ query }: { query: { busy: boolean; reload: () => void } }) { return <Button variant="secondary" loading={query.busy} onClick={query.reload}><RefreshCw size={16} aria-hidden="true" />Atualizar</Button>; }
+export function Pager({ offset, length, limit = 10, onChange, busy = false, context = 'registros' }: { offset: number; length: number; limit?: number; onChange: (offset: number) => void; busy?: boolean; context?: string }) {
+  return <Pagination navigationLabel={`Paginação de ${context}`} hasPrevious={!busy && offset > 0} hasNext={!busy && length === limit} onPrevious={() => onChange(Math.max(0, offset - limit))} onNext={() => onChange(offset + limit)} label={length ? `Registros ${offset + 1}–${offset + length} · total não informado` : `Página vazia · posição ${offset} · volte à anterior`} />;
+}
+export interface Mutation { title: string; description: string; fields?: ReactNode; submitLabel?: string; run: (token: string, data: FormData) => Promise<unknown>; done?: () => void; }
+export function MutationDialog({ mutation, close }: { mutation: Mutation | null; close: () => void }) {
+  const { account } = useSession();
+  const toast = useToast();
+  const [token, setToken] = useState<string | null>(null), [epoch, setEpoch] = useState(0), [busy, setBusy] = useState(false), [error, setError] = useState<unknown>();
+  async function submit(event: FormEvent) {
+    event.preventDefault(); if (!token || busy || !mutation) return;
+    const challenge = token, data = new FormData(event.currentTarget as HTMLFormElement); setToken(null); setBusy(true); setError(undefined);
+    try { await mutation.run(challenge, data); toast({ title: 'Ação concluída', description: mutation.title, tone: 'success' }); mutation.done?.(); close(); }
+    catch (e) { setError(e); }
+    finally { setBusy(false); setEpoch(v => v + 1); }
+  }
+  return <Dialog open={!!mutation} onOpenChange={open => { if (!open && !busy) close(); }} title={mutation?.title ?? 'Ação'} description={mutation?.description ?? ''}>
+    <form onSubmit={submit} className="stack">{mutation?.fields}{error != null && <Alert title="Ação não concluída" tone="danger">{errorText(error)}</Alert>}{account && <TurnstileWidget key={epoch} action="domain_mutation" cdata={account.csrfToken} onToken={setToken} />}<div className="actions"><Button variant="secondary" disabled={busy} onClick={close}>Cancelar</Button><Button type="submit" loading={busy} disabled={!token}>{mutation?.submitLabel ?? 'Confirmar ação'}</Button></div></form>
+  </Dialog>;
+}

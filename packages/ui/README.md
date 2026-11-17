@@ -110,7 +110,7 @@ regras de domínio, requisições e validação de negócio pertencem ao consumi
 | `AppHeader`, `AppShell` | Header: title/children; Shell: items/activeItem/onNavigate/title/children, skip link e drawer móvel; use um shell por documento |
 | `Breadcrumb` | items `{label,href?}[]`; último item indica página atual |
 | `Tabs` | label/items `{id,label,content,disabled?}[]`; value/onValueChange ou defaultValue; setas trocam abas |
-| `Pagination` | hasPrevious/hasNext/onPrevious/onNext/label; não exige nem inventa total de registros |
+| `Pagination` | hasPrevious/hasNext/onPrevious/onNext/label; navigationLabel distingue landmarks quando há várias listas na tela; não exige nem inventa total de registros |
 | `DataTable<T>`, `Column<T>` | data/columns `{key,label,render,align?}`/getRowKey/caption; tabela semântica com rolagem local por teclado quando necessária; ordenação e busca são externas |
 | `DataToolbar` | search/onSearch/searchLabel/placeholder/children; busca controlada, filtros no slot children |
 | `MetricCard` | label/value/unit/description/icon; recebe números formatados e contexto do período |

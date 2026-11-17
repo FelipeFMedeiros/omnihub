@@ -55,7 +55,7 @@ export function createApp({ db, corsOrigins = ['http://localhost:5173'], runtime
       console.error(JSON.stringify({ event: 'request_failed', code: 'INTERNAL_SERVER_ERROR' }));
       return status(500, { error: { code: 'INTERNAL_SERVER_ERROR', message: 'Falha interna ao processar a requisição.' } });
     })
-    .use(cors({ origin: [...corsOrigins], credentials: true, methods: ['GET', 'POST', 'OPTIONS'], allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'X-Turnstile-Token'] }))
+    .use(cors({ origin: [...corsOrigins], credentials: true, methods: ['GET', 'POST', 'OPTIONS'], allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'X-Turnstile-Token'], exposeHeaders: ['Retry-After'] }))
     .onRequest(async ({ request, set, server }) => {
       // Elysia aceita a barra final: a política deve usar a mesma rota canônica.
       const path = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
