@@ -150,7 +150,9 @@ retoma jobs falhos nem reinicia orçamento automaticamente.
 
 ERP é pré-cadastrado pelo operador em erp_destinations e permitido no arquivo
 privado ERP_TARGETS_FILE da TASK-013. Pode estar DISABLED para seleção. Workspace,
-ID, configKey e origem loopback devem coincidir. Endpoints e segredos HMAC são
+ID, configKey e origem permitida devem coincidir. Loopback continua padrão;
+a TASK-015 admite origem Compose exata configurada pelo operador em
+`ERP_ALLOWED_ORIGINS` (veja [Docker integrado](task-015.md)). Endpoints e segredos HMAC são
 exclusivos; armazém/recibos ficam em instâncias/transportes dedicados por negócio.
 UI envia só ID. Troca de ERP bloqueada com jobs QUEUED/PROCESSING/FAILED ou
 despacho não confirmado/faturamento pendente, exigindo conciliação administrativa. Seleção não move

@@ -67,7 +67,7 @@ describe.skipIf(!testDatabaseUrl)('QA Independente TASK-006 — Invariantes de T
 
   test('[QA-006-02] Isolamento de Estoque e Operações: outro workspace não acessa dados ou trace de terceiros', async () => {
     const foreignWorkspaceId = Bun.randomUUIDv7();
-    const foreignContext = { workspaceId: foreignWorkspaceId, connectionId: null, erpDestinationId: null };
+    const foreignContext = { workspaceId: foreignWorkspaceId, connectionId: null };
     const foreignOps = new OperationsService(f.db, foreignContext);
     const foreignInv = new InventoryService(f.db, foreignContext);
 
@@ -85,7 +85,7 @@ describe.skipIf(!testDatabaseUrl)('QA Independente TASK-006 — Invariantes de T
       id: jobId,
       externalOrderId: 'foreign-test',
       fingerprint: jobId,
-      state: 'COMPLETED',
+      state: 'SUCCEEDED',
       rawSnapshot: {},
       canonicalSnapshot: null,
       erpSnapshot: null,

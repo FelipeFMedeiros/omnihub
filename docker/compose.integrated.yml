@@ -1,0 +1,85 @@
+name: omnihub-task015
+x-image: &image
+  image: ${OMNIHUB_IMAGE:-omnihub-integrated:task015}
+x-runtime: &runtime
+  <<: *image
+  init: true
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: omnihub
+      POSTGRES_DB: omnihub_task015
+      POSTGRES_PASSWORD_FILE: /run/secrets/db-password
+    volumes: [data:/var/lib/postgresql/data]
+    secrets: [db-password]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U omnihub -d omnihub_task015']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  migrate:
+    <<: *runtime
+    env_file: ${DOCKER_PRIVATE_DIR:?Run docker/setup.ps1}/database.env
+    command: [bun, apps/hub-api/scripts/docker-migrate.ts]
+    depends_on:
+      db: {condition: service_healthy}
+    restart: 'no'
+  app:
+    <<: *runtime
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        VITE_TURNSTILE_SITE_KEY: ${VITE_TURNSTILE_SITE_KEY:?Configure public sitekey}
+    env_file: ${DOCKER_PRIVATE_DIR}/runtime.env
+    environment:
+      ERP_TARGETS_FILE: /run/secrets/erp-targets
+      CONNECTION_KEYRING_FILE: /run/secrets/connection-keys
+    secrets: [erp-targets, connection-keys]
+    ports: ['127.0.0.1:${APP_PORT:-3000}:3000']
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      mock-erp: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, bun, -e, "const r=await fetch('http://127.0.0.1:3000/health');process.exit(r.ok?0:1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+  mock-erp:
+    <<: *runtime
+    env_file: ${DOCKER_PRIVATE_DIR}/mock.env
+    command: [bun, apps/mock-erp/src/index.ts]
+    healthcheck:
+      test: [CMD, bun, -e, "const r=await fetch('http://127.0.0.1:3002/health');process.exit(r.ok?0:1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+  fixture:
+    <<: *runtime
+    env_file: ${DOCKER_PRIVATE_DIR}/runtime.env
+    profiles: [tools]
+    command: [bun, apps/hub-api/scripts/docker-fixture.ts, --synthetic-demo]
+    volumes:
+      - type: bind
+        source: ${DOCKER_PRIVATE_DIR}/synthetic-account.json
+        target: /run/provision/synthetic-account.json
+      - type: bind
+        source: ${DOCKER_PRIVATE_DIR}/erp-targets.json
+        target: /run/provision/erp-targets.json
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+volumes:
+  data:
+secrets:
+  db-password:
+    file: ${DOCKER_PRIVATE_DIR}/db-password
+  erp-targets:
+    file: ${DOCKER_PRIVATE_DIR}/erp-targets.json
+  connection-keys:
+    file: ${DOCKER_PRIVATE_DIR}/connection-keys.json

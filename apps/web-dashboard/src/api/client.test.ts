@@ -2,6 +2,12 @@ import { describe, expect, test } from 'bun:test';
 import { ApiClient, ApiError, errorText, retryDeadline } from './client';
 
 describe('dashboard HTTP client', () => {
+  test('integrated client follows the opened origin through relative paths', async () => {
+    let target: RequestInfo | URL | undefined;
+    const client = new ApiClient('', async input => { target = input; return Response.json({ ok: true }); });
+    await client.get('/api/auth/session');
+    expect(target).toBe('/api/auth/session');
+  });
   test('credentials and mutation protections use one transport; no bearer and GET has no challenge', async () => {
     const calls: RequestInit[] = [];
     const client = new ApiClient('http://localhost:3000', async (_input, init) => { calls.push(init!); return Response.json({ ok: true }); });

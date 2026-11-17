@@ -18,6 +18,7 @@ import { createTurnstileVerifier, type SiteverifyFetch } from './plugins/turnsti
 import { authRoutes } from './routes/auth.routes';
 import { connectionRoutes } from './routes/connections.routes';
 import type { AuthenticatedSession } from './plugins/auth';
+import type { StaticSite } from './static-site';
 
 interface AppOptions {
   readonly db: Database;
@@ -25,9 +26,10 @@ interface AppOptions {
   readonly runtime?: PipelineRuntime;
   readonly security?: SecurityConfig;
   readonly siteverifyFetch?: SiteverifyFetch;
+  readonly staticSite?: StaticSite;
 }
 
-export function createApp({ db, corsOrigins = ['http://localhost:5173'], runtime, security, siteverifyFetch }: AppOptions) {
+export function createApp({ db, corsOrigins = ['http://localhost:5173'], runtime, security, siteverifyFetch, staticSite }: AppOptions) {
   const limiter = new EdgeRateLimiter();
   const auth = security ? new AuthService(db, security) : undefined;
   const verifier = security ? createTurnstileVerifier(security, siteverifyFetch) : undefined;
@@ -121,5 +123,6 @@ export function createApp({ db, corsOrigins = ['http://localhost:5173'], runtime
     .use(inventoryRoutes(request => new InventoryService(db, context(request))))
     .use(auth && verifier ? authRoutes(auth, verifier) : new Elysia())
     .use(connectionRoutes(db, runtime ?? { adminToken: '', webhookSecret: '', erpUrl: '', mockAdminToken: '' }, context, session))
-    .use(pipelineRoutes(db, runtime ?? { adminToken: '', webhookSecret: '', erpUrl: '', mockAdminToken: '' }, context));
+    .use(pipelineRoutes(db, runtime ?? { adminToken: '', webhookSecret: '', erpUrl: '', mockAdminToken: '' }, context))
+    .all('*', ({ request }) => staticSite ? staticSite(request) : new Response(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'Rota não encontrada.' } }), { status: 404, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } }), { detail: { hide: true } });
 }

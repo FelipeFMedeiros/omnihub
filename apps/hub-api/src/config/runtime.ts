@@ -36,6 +36,8 @@ export function validateTargetBindings(targets: readonly ErpTargetBinding[]) {
   }
 }
 export async function createRuntime(db: Database, env: NodeJS.ProcessEnv = process.env): Promise<PipelineRuntime> {
+  // Optional independent custody validation, also in synthetic mode without an official app.
+  if (env.CONNECTION_KEYRING_FILE) await CredentialCipher.fromFile(env.CONNECTION_KEYRING_FILE);
   const runtime: PipelineRuntime = { adminToken: env.HUB_ADMIN_TOKEN ?? '', webhookSecret: env.ERP_WEBHOOK_SECRET ?? '', erpUrl: env.MOCK_ERP_URL ?? 'http://127.0.0.1:3002', mockAdminToken: env.MOCK_ERP_ADMIN_TOKEN ?? '', pipelines: [], erpTargets: [] };
   if (runtime.adminToken && runtime.adminToken.length < 32) throw new Error('HUB_ADMIN_TOKEN requires at least 32 characters');
   if (env.ERP_TARGETS_FILE) {

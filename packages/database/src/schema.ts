@@ -67,7 +67,7 @@ export const erpDestinations = pgTable('erp_destinations', {
   uniqueIndex('erp_destinations_scope_id').on(table.workspaceId, table.id),
   uniqueIndex('erp_destinations_one_active').on(table.workspaceId).where(sql`${table.state} = 'ACTIVE'`),
   check('erp_destinations_state', sql`${table.state} IN ('ACTIVE','DISABLED')`),
-  check('erp_destinations_endpoint', sql`(${table.state} <> 'ACTIVE' OR ${table.endpointOrigin} IS NOT NULL) AND (${table.endpointOrigin} IS NULL OR ${table.endpointOrigin} ~ '^http://127[.]0[.]0[.]1:[0-9]{1,5}$')`),
+  check('erp_destinations_endpoint', sql`(${table.state} <> 'ACTIVE' OR ${table.endpointOrigin} IS NOT NULL) AND (${table.endpointOrigin} IS NULL OR ${table.endpointOrigin} ~ '^http://(127[.]0[.]0[.]1|[a-z][a-z0-9-]*):[0-9]{1,5}$')`),
 ]);
 
 export const authSessions = pgTable('auth_sessions', {

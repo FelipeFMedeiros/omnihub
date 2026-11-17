@@ -25,7 +25,8 @@ export class ApiClient {
   private privateReads = new AbortController();
   private retryAt = 0;
   onUnauthorized?: () => void;
-  constructor(readonly baseUrl: string, private readonly transport: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> = (input, init) => fetch(input, init)) {
+  constructor(readonly baseUrl: string = '', private readonly transport: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> = (input, init) => fetch(input, init)) {
+    if (baseUrl === '') return;
     const url = new URL(baseUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== '/') throw new Error('VITE_HUB_API_URL deve conter somente a origem HTTP do Hub.');
   }
@@ -65,4 +66,4 @@ export class ApiClient {
     return value as T;
   }
 }
-export const api = new ApiClient(import.meta.env?.VITE_HUB_API_URL || 'http://localhost:3000');
+export const api = new ApiClient(import.meta.env?.VITE_HUB_API_URL || '');

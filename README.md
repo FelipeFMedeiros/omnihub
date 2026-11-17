@@ -4,7 +4,17 @@ O [design system](packages/ui/README.md) está disponível no catálogo interati
 em **http://localhost:6006**, com `bun run dev:ui`. Inclui temas claro/escuro,
 fundamentos da marca, componentes e padrões responsivos. A TASK-009 entrega
 essa base visual. A implementação local da [TASK-006](docs/integrations/task-006.md)
-conecta o dashboard aos contratos reais, aguardando QA independente e revisão do autor.
+conecta o dashboard aos contratos reais e permanece em revisão pelo autor.
+
+Para executar UI/API/worker na mesma origem com Docker, leia o
+[guia TASK-015](docs/integrations/task-015.md). Na raiz, execute uma vez
+`powershell -NoProfile -File docker/setup.ps1` e depois
+`docker compose --env-file docker/.env.docker -f docker/compose.integrated.yml up -d --build --wait`.
+Abra **http://localhost:3000**. Cadastro normal é vazio; a demonstração sintética
+é opt-in. Esse projeto/volume/configuração são separados do ambiente legado.
+TASK-015 foi aprovada pelo QA independente: 297 testes Bun, quatro testes de
+navegador e verificações da imagem Docker. A revisão da TASK-006 e seu gate OAuth
+continuam abertos.
 
 Hub omnichannel com Representação Intermediária (IR), desenvolvido como PoC do TCC.
 As TASK-001 e TASK-002 entregam os contratos canônicos com TypeBox, persistência
@@ -41,7 +51,7 @@ packages/tsconfig/         TypeScript estrito compartilhado
 docker/docker-compose.yml  PostgreSQL 17 Alpine com volume e healthcheck
 ```
 
-## Preparar o ambiente
+## Preparar o ambiente com Vite/HMR e banco-only
 
 Execute na raiz do repositório, em PowerShell:
 
@@ -49,7 +59,7 @@ Execute na raiz do repositório, em PowerShell:
 bun install
 if (!(Test-Path .env)) { Copy-Item .env.example .env }
 bun run setup:local
-bun run docker:up
+bun run docker:db:up
 bun run db:generate
 bun run db:migrate
 bun run db:seed
@@ -57,13 +67,14 @@ bun run db:seed
 
 O `.env.example` contém somente credenciais locais e placeholders. O `.env` real
 é ignorado pelo Git e nunca deve ser enviado ao repositório ou ao cofre.
-Os scripts `db:*` e `docker:*` carregam explicitamente o `.env` da raiz.
+Os scripts `db:*` e `docker:db:*` carregam o `.env` da raiz; o Docker integrado
+usa somente `docker/.env.docker` e sua configuração privada independente.
 
 O exemplo publica o banco em `127.0.0.1:55432`, acessível apenas pelo loopback;
 dentro do contêiner, o PostgreSQL continua na porta `5432`. Se a porta do host
 estiver ocupada ou reservada pelo Windows, altere `POSTGRES_PORT` no `.env`
 (por exemplo, `55433`) e a porta nas duas URLs `DATABASE_URL` e `TEST_DATABASE_URL`.
-Depois execute novamente `bun run docker:up`.
+Depois execute novamente `bun run docker:db:up`.
 
 Para usar o Compose diretamente com as variáveis locais:
 
@@ -265,10 +276,15 @@ credenciais: `bun test packages/marketplace-adapters/tests`.
 
 | Comando | Finalidade |
 | --- | --- |
-| `bun run docker:up` | Subir o PostgreSQL com volume persistente |
+| `bun run docker:setup` | Configuração integrada inicial, sem ler segredos legados |
+| `bun run docker:up` | Build/subida integrada e health na origem3000 |
+| `bun run docker:db:up` | Subir somente o PostgreSQL legado, para Vite/HMR |
 | `bun run setup:local` | Gerar tokens de desenvolvimento ausentes sem imprimi-los |
-| `bun run docker:logs` | Acompanhar logs do banco |
-| `bun run docker:down` | Parar o Compose, preservando o volume |
+| `bun run docker:logs` | Acompanhar logs do ambiente integrado |
+| `bun run docker:status` | Estado de todos os serviços integrados |
+| `bun run docker:rebuild` | Rebuild/subida integrada sem reset de dados |
+| `bun run docker:fixture` | Provisionar sintéticos opt-in; reiniciar app depois |
+| `bun run docker:down` | Parar o integrado, preservando volume e chaves |
 | `bun run db:generate` | Gerar migration a partir do schema |
 | `bun run db:migrate` | Aplicar migrations na `DATABASE_URL` |
 | `bun run db:seed` | Inserir catálogo e mapeamentos sandbox |
@@ -277,7 +293,7 @@ credenciais: `bun test packages/marketplace-adapters/tests`.
 | `bun test` / `bun run test` | Executar a suíte Bun |
 | `bun run dev:api` | Iniciar Hub API com watch, porta 3000 |
 | `bun run dev:mock` | Iniciar o Mock ERP em memória, porta 3002 |
-| `bun run dev:web` | Reservado ao dashboard, porta 5173 (TASK-006) |
+| `bun run dev:web` | Dashboard com Vite/HMR, porta5173 |
 | `bun run dev:ui` | Abrir catálogo interativo do design system, porta 6006 |
 | `bun run build:ui` | Gerar catálogo estático em packages/ui/storybook-static |
 | `bun run preview:ui` | Servir localmente o catálogo compilado, porta 6006 |

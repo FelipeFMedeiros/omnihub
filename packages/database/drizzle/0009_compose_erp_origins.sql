@@ -1,0 +1,2 @@
+ALTER TABLE "erp_destinations" DROP CONSTRAINT "erp_destinations_endpoint";--> statement-breakpoint
+ALTER TABLE "erp_destinations" ADD CONSTRAINT "erp_destinations_endpoint" CHECK (("erp_destinations"."state" <> 'ACTIVE' OR "erp_destinations"."endpoint_origin" IS NOT NULL) AND ("erp_destinations"."endpoint_origin" IS NULL OR "erp_destinations"."endpoint_origin" ~ '^http://(127[.]0[.]0[.]1|[a-z][a-z0-9-]*):[0-9]{1,5}$'));

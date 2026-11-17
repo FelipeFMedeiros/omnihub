@@ -13,11 +13,17 @@ bun run dev:mock
 bun run dev:web
 ```
 
-Interface: http://localhost:5173. Hub: http://localhost:3000. Mock ERP:
+No modo [Docker integrado](../../docs/integrations/task-015.md), interface e API
+usam http://localhost:3000, sem Vite/preview. O cliente usa caminhos relativos
+por padrão; no desenvolvimento5173 o proxy Vite encaminha `/api` ao Hub.
+`VITE_HUB_API_URL` continua disponível como override público explícito.
+
+Interface com HMR: http://localhost:5173. Hub: http://localhost:3000. Mock ERP:
 http://127.0.0.1:3002. Preserve localhost em UI/API para cookies do mesmo site.
 `/overview`, `/inventory`, `/inspector` e `/connections` aceitam navegação direta;
-em produção o servidor estático precisa redirecionar rotas de aplicação para
-`index.html`. O retorno OAuth usa `/connections` sem parâmetros privados.
+o Hub integrado serve o shell privado nessas rotas e em `/`, `/login`, `/register`,
+somente GET/HEAD, com 404 real para os outros caminhos. O retorno OAuth usa
+`/connections` sem parâmetros privados.
 
 JWT fica somente no cookie HttpOnly. O cliente mantém CSRF e metadados da conta
 em memória. `localStorage` guarda exclusivamente o tema. Turnstile é carregado

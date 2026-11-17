@@ -1,0 +1,4 @@
+# Explicit tooling override; never used by the default demonstration command.
+services:
+  db:
+    ports: ['127.0.0.1:${DB_TOOLS_PORT:-55435}:5432']
