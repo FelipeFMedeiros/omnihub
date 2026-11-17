@@ -12,6 +12,11 @@ O cofre preserva fonte, hashes, saídas e limites em
 Contrato gerado dos handlers: [OpenAPI](task-014.openapi.json).
 A interface pertence à TASK-006; não há tela nova nesta entrega.
 
+Atualização de17/11/2026: o autor concluiu OAuth público no Docker com vendedor
+de teste; leitura de metadados corroborou confirmação, vínculo e medição. O
+[roteiro do primeiro pedido](mercado-livre-testes.md) registra o estado atual,
+o que falta preparar e a diferença entre vínculo persistente e tentativa da sessão.
+
 ## Contratos de navegador
 
 As rotas abaixo usam sessão HttpOnly revogável. Workspace vem da sessão no
@@ -70,9 +75,10 @@ tentativa vencida ou geração invalidada impedem ativação. Confirmação bloq
 sessão contra logout. Identidade existente nunca muda; índice único resolve
 claims concorrentes da mesma conta entre negócios. Disable não libera identidade.
 
-São aceitos a origem HTTPS cadastrada e o upstream local configurado. Quando o
-Hub usa HTTP loopback, também o **Host público fixo** do redirect preservado pelo
-cloudflared é aceito no upstream HTTP. Não se confia em headers forwarded. A
+São aceitos a origem HTTPS cadastrada e o upstream local configurado. Também é
+aceito o **Host público fixo** do redirect preservado no upstream HTTP quando o
+Hub usa HTTP loopback ou quando sua origem canônica coincide com o redirect
+HTTPS (terminação TLS no proxy/túnel). Não se confia em headers forwarded. A
 troca/validação utiliza o redirect HTTPS exato. SameSite=Lax, Secure determinado
 pela URL pública, Origin e CSRF não foram relaxados. Respostas usam no-store e
 no-referrer. O aplicativo não registra URL de callback; infraestrutura externa
@@ -82,6 +88,10 @@ OAuth administrativo histórico `/api/oauth/meli/start` e `/smoke` não ativa lo
 Runtime padrão não inicializa OAuth global nem lê arquivo global de tokens.
 
 ## Criptografia e refresh
+
+No Docker integrado, use `bun run docker:meli` após preencher a aplicação no
+`.env`; [passo a passo e limites](task-015.md#mercado-livre-oficial-no-docker).
+Somente montar/validar `CONNECTION_KEYRING_FILE` não habilita o OAuth oficial.
 
 Opt-in: CONNECTIONS_ENABLED=true. CONNECTION_KEYS_FILE aponta para JSON privado
 fora do banco, Git e preferencialmente da worktree. Formato com placeholders:

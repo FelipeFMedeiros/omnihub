@@ -77,6 +77,56 @@ migrador e corrija a configuração/SQL; depois repita `up`. Health mede somente
 conexão SQL, sem atestar saúde de marketplace. ERP perdido depois do startup é
 tratado pelo retry persistente; banco perdido faz `/health` retornar503.
 
+## Mercado Livre oficial no Docker
+
+A instalação inicial permite simulações locais. A chave de criptografia é
+montada/validada, mas OAuth oficial só é habilitado quando a aplicação e
+`CONNECTION_KEYS_FILE` também estão configurados. `MELI_NOT_CONFIGURED` é uma
+recusa local do Hub antes de chamar o Mercado Livre; não significa secret
+recusado pelo provedor. Alterar apenas o `.env` da raiz não muda o container.
+
+Com a origem HTTPS já selecionada por `docker:origin`, preencha no `.env` local
+somente os valores da aplicação necessários: `MELI_APP_ID`, `MELI_CLIENT_SECRET`
+e `MELI_REDIRECT_URI`. O callback deve ser exatamente a origem selecionada mais
+`/api/oauth/meli/callback`, igual ao cadastro salvo no DevCenter. Em seguida:
+
+```powershell
+# Validar sem escrever arquivos/recriar o app
+powershell -NoProfile -File docker/configure-meli.ps1 -Check
+# Aplicar e recriar somente app; não precisa rebuild para credenciais
+bun run docker:meli
+# Outra fonte privada já existente
+bun run docker:meli -EnvFile C:/caminho/privado/mercado-livre.env
+```
+
+O helper é exclusivo de desenvolvimento. Ele copia apenas essas três variáveis
+para `runtime.env` no diretório apontado por `docker/.env.docker`, define
+`CONNECTIONS_ENABLED=true` e `CONNECTION_KEYS_FILE=/run/secrets/connection-keys`.
+Usa o keyring Docker existente, preserva bytes do arquivo, salva backup privado
+do runtime e não importa `MELI_REFRESH_TOKEN`, grants, chaves ou dados do banco
+legado. Os valores não aparecem na saída nem são argumentos de linha de comando.
+São aceitos valores literais de uma linha, com aspas opcionais; não há expansão
+de expressões/env. `-ConfigPath` seleciona outra configuração Docker existente.
+
+Depois de trocar o túnel, selecione a nova origem, altere `MELI_REDIRECT_URI` na
+fonte privada e salve redirect/notificações no DevCenter; execute `docker:meli`
+novamente. Não rode setup/seed/fixture para esta operação nem regenere o keyring.
+O configurador não altera o painel externo. `docker:up` reutiliza a configuração
+já aplicada, sem reimportar automaticamente o `.env`.
+
+Configurar o servidor não conecta uma loja. Inicie OAuth em Conexões, autorize
+com o vendedor de teste e confirme o retorno na mesma sessão do Hub. Um início
+`200` comprova preparo da tentativa, não a validade do secret/grant ou a identidade
+oficial: essas verificações acontecem após a autorização no provedor.
+
+O callback aceita também o salto HTTP do terminador TLS quando o host coincide
+com o redirect e a origem HTTPS canônica configurados. Cabeçalhos forwarded
+não escolhem o host permitido. State, PKCE, validade, uso único, sessão iniciadora
+e confirmação explícita continuam exigidos; o grant usa o redirect HTTPS exato.
+
+Teste do configurador com dados sintéticos: `powershell -NoProfile -File
+docker/tests/meli-config.test.ps1` (não toca o Docker real nem o banco).
+
 ## HTTP e configuração pública
 
 `/`, `/login`, `/register`, `/overview`, `/inventory`, `/inspector`, `/connections`

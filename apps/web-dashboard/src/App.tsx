@@ -17,7 +17,7 @@ export function App() {
   const previousPath = useRef(location.pathname);
   useEffect(() => {
     document.title = `${items.find(i => i.id === location.pathname)?.label ?? (location.pathname === '/register' ? 'Cadastro' : 'Entrar')} · Omnihub`;
-    if (previousPath.current !== location.pathname) { document.getElementById('oh-main-content')?.focus(); window.scrollTo(0, 0); previousPath.current = location.pathname; }
+    if (previousPath.current !== location.pathname) { const main = document.getElementById('oh-main-content'); main?.focus({ preventScroll: true }); main?.scrollTo(0, 0); window.scrollTo(0, 0); previousPath.current = location.pathname; }
   }, [location.pathname]);
   if (session.loading) return <main className="center"><p role="status">Consultando sessão…</p></main>;
   if (session.error) return <main className="center"><ErrorState headingLevel={1} title={sessionErrorTitle(session.error)} description={errorText(session.error)} onRetry={session.refresh} /></main>;

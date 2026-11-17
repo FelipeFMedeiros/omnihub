@@ -20,6 +20,28 @@ usam http://localhost:3000, sem Vite/preview. O cliente usa caminhos relativos
 por padrão; no desenvolvimento5173 o proxy Vite encaminha `/api` ao Hub.
 `VITE_HUB_API_URL` continua disponível como override público explícito.
 
+Se o túnel mudar, use `bun run docker:origin -PublicOrigin https://SEU-DOMINIO`,
+sem barra final. Esse atalho altera as origens no runtime privado do Docker;
+o `.env` da raiz pertence ao desenvolvimento Bun e não configura esse container.
+
+## Rolagem, detalhes e carregamento
+
+O shell ocupa o viewport; cabeçalho e sidebar permanecem visíveis e o conteúdo
+principal tem rolagem própria. A sidebar também pode rolar se seu conteúdo não
+couber. Ao navegar entre áreas, foco e rolagem do conteúdo voltam ao início.
+
+Os detalhes das métricas usam o Popover do design system, com Escape, retorno
+de foco e links acessíveis; abrir um detalhe não aumenta o cartão ou a página.
+Skeletons aparecem no primeiro carregamento ou em uma troca efetiva de filtro.
+Durante polling/refresh, os dados ficam montados e a indicação de atualização
+não ocupa espaço novo no layout. O botão mantém um único ícone durante loading.
+
+`useQuery` aceita uma chave de retenção opcional. No overview ela inclui negócio
+e período: Atualizar pode mover a janela temporal conservando os últimos dados
+enquanto consulta, mas mudar o período/negócio não exibe dados do escopo anterior.
+O horário mostrado continua sendo o da coleta dos valores visíveis. Falhas
+mantêm esses valores com aviso; não são apresentadas como uma coleta nova.
+
 Interface com HMR: http://localhost:5173. Hub: http://localhost:3000. Mock ERP:
 http://127.0.0.1:3002. Preserve localhost em UI/API para cookies do mesmo site.
 `/overview`, `/inventory`, `/inspector` e `/connections` aceitam navegação direta;

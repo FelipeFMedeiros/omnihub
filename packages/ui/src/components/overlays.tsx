@@ -18,8 +18,8 @@ export function AlertDialog({ trigger, title, description, confirmLabel = 'Confi
     <AlertPrimitive.Title className="oh-dialog-title">{title}</AlertPrimitive.Title><AlertPrimitive.Description className="oh-alert-description">{description}</AlertPrimitive.Description><div className="oh-dialog-footer"><AlertPrimitive.Cancel asChild><Button variant="secondary">Cancelar</Button></AlertPrimitive.Cancel><AlertPrimitive.Action asChild><Button variant="danger" onClick={onConfirm}>{confirmLabel}</Button></AlertPrimitive.Action></div>
   </AlertPrimitive.Content></AlertPrimitive.Portal></AlertPrimitive.Root>;
 }
-export function Popover({ trigger, label, children }: { trigger: ReactElement; label: string; children: ReactNode }) {
-  return <PopoverPrimitive.Root><PopoverPrimitive.Trigger asChild>{trigger}</PopoverPrimitive.Trigger><PopoverPrimitive.Portal><PopoverPrimitive.Content className="oh-popover" sideOffset={8} aria-label={label}>
+export function Popover({ trigger, label, children, align = 'center' }: { trigger: ReactElement; label: string; children: ReactNode; align?: 'start' | 'center' | 'end' }) {
+  return <PopoverPrimitive.Root><PopoverPrimitive.Trigger asChild>{trigger}</PopoverPrimitive.Trigger><PopoverPrimitive.Portal><PopoverPrimitive.Content className="oh-popover" align={align} collisionPadding={16} sideOffset={8} aria-label={label}>
     {children}<PopoverPrimitive.Close asChild><IconButton variant="ghost" size="sm" label="Fechar opções"><X size={16} aria-hidden="true" /></IconButton></PopoverPrimitive.Close>
   </PopoverPrimitive.Content></PopoverPrimitive.Portal></PopoverPrimitive.Root>;
 }

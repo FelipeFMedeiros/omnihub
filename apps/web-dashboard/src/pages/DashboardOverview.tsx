@@ -1,24 +1,26 @@
 ﻿import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import { Activity, ChevronDown, PackageCheck, ScanLine, ShieldCheck, Timer } from 'lucide-react';
-import { Alert, Button, Card, DataTable, EmptyState, Field, Select } from '@omnihub/ui';
+import { Activity, ChevronDown, Info, PackageCheck, ScanLine, ShieldCheck, Timer } from 'lucide-react';
+import { Alert, Button, Card, DataTable, EmptyState, Field, Popover, Select } from '@omnihub/ui';
+import { useSession } from '../auth';
 import { useQuery } from '../api/useQuery';
 import type { Connection, Measurement, Metrics } from '../api/contracts';
-import { Badge, dateTime, modeLabel, MutationDialog, number, PageTitle, QueryState, Refresh, type Mutation } from '../components/shared';
+import { Badge, dateTime, modeLabel, MutationDialog, number, PageTitle, QuerySkeleton, QueryState, Refresh, type Mutation } from '../components/shared';
 import { api } from '../api/client';
 
 export const stageLabels: Record<string, string> = { fetchMs: 'Consulta ao canal', parseMs: 'Tradução IR + validação do adaptador', validationMs: 'Validação independente da IR', reserveMs: 'Reserva atômica / banco', emitMs: 'Emissão do payload ERP', erpMs: 'ERP · HTTP, espera e confirmação', syncMs: 'Sincronização de saldo', totalMs: 'Pipeline completo' };
 export function DashboardOverview() {
+  const { account } = useSession();
   const [hours, setHours] = useState('24'), [window, setWindow] = useState(() => metricWindow(24)), [mutation, setMutation] = useState<Mutation | null>(null);
   const [verifiedAt, setVerifiedAt] = useState<number | null>(null);
-  const metrics = useQuery<Metrics>(`/api/v1/dashboard/metrics?from=${window.from}&to=${window.to}`, 30000);
+  const metrics = useQuery<Metrics>(`/api/v1/dashboard/metrics?from=${window.from}&to=${window.to}`, 30000, `${account?.workspace.id}:${hours}`);
   const measured = useQuery<{ data: Measurement[] }>('/api/v1/dashboard/connections', 30000);
   const shops = useQuery<{ data: Connection[] }>('/api/v1/connections', 30000);
   const refresh = () => { setWindow(metricWindow(Number(hours))); measured.reload(); shops.reload(); };
   const m = metrics.data, parse = m?.durations.find(d => d.stage === 'parseMs');
   const rows = measured.data?.data.map(row => ({ ...row, name: shops.data?.data.find(c => c.id === row.id)?.name ?? row.name })) ?? [];
-  return <div className="stack page"><PageTitle eyebrow="Sua operação" title="Visão geral" description="Pedidos, estoque e entregas em um só lugar."><div className="overview-controls"><div className="period-controls"><Field label="Período"><Select value={hours} onChange={e => { setHours(e.target.value); setWindow(metricWindow(Number(e.target.value))); }}><option value="24">Últimas 24 horas</option><option value="168">Últimos 7 dias</option><option value="720">Últimos 30 dias</option></Select></Field><Refresh query={{ busy: metrics.busy, reload: refresh }} /></div><p className="oh-hint update-stamp" role="status">{metrics.busy ? 'Atualizando…' : m ? <>Atualizado em <time dateTime={m.collectedAt}>{dateTime(m.collectedAt)}</time></> : 'Aguardando atualização'}</p></div></PageTitle>
-    <QueryState query={metrics}>{m && <>
+  return <div className="stack page"><PageTitle eyebrow="Sua operação" title="Visão geral" description="Pedidos, estoque e entregas em um só lugar."><div className="overview-controls"><div className="period-controls"><Field label="Período"><Select value={hours} onChange={e => { setHours(e.target.value); setWindow(metricWindow(Number(e.target.value))); }}><option value="24">Últimas 24 horas</option><option value="168">Últimos 7 dias</option><option value="720">Últimos 30 dias</option></Select></Field><Refresh query={{ busy: metrics.busy, reload: refresh }} /></div><p className="oh-hint update-stamp" role="status">{m ? <>Atualizado em <time dateTime={m.collectedAt}>{dateTime(m.collectedAt)}</time></> : 'Aguardando atualização'}</p></div></PageTitle>
+    <QueryState query={metrics} loading={<QuerySkeleton overview />}>{m && <>
       {m.receivedNotifications === 0 && <EmptyState headingLevel={2} title="Seu negócio está pronto para começar" description="Nenhum evento recebido neste período. Conecte uma loja e vincule os anúncios antes de simular." action={<Link to="/connections">Gerenciar conexões</Link>} />}
       <div className="metric-grid" aria-label="Resumo do período">
         <SummaryMetric label="Pedidos consolidados" value={number(m.acceptedOrders)} unit="pedidos únicos" icon={<PackageCheck size={18} />}><p>Pedidos criados pelas execuções recebidas neste período. Duplicidades não criam um novo pedido.</p><Link to="/inspector">Inspecionar execuções</Link></SummaryMetric>
@@ -37,6 +39,6 @@ export function DashboardOverview() {
   </div>;
 }
 function SummaryMetric({ label, value, unit, icon, children }: { label: string; value: string; unit: string; icon: ReactNode; children: ReactNode }) {
-  return <details className="summary-metric"><summary><span className="metric-label">{label}{icon}</span><strong className={`metric-value${value === 'Sem amostras' ? ' metric-value--empty' : ''}`}>{value}</strong><span className="metric-unit">{unit}</span><span className="metric-toggle">Detalhes <ChevronDown size={14} aria-hidden="true" /></span></summary><div className="metric-detail">{children}</div></details>;
+  return <section className="summary-metric" aria-label={label}><span className="metric-label">{label}{icon}</span><strong className={`metric-value${value === 'Sem amostras' ? ' metric-value--empty' : ''}`}>{value}</strong><span className="metric-unit">{unit}</span><Popover align="start" label={`Detalhes de ${label}`} trigger={<Button variant="ghost" size="sm" className="metric-toggle" aria-label={`Detalhes de ${label}`}><Info size={15} aria-hidden="true" />Detalhes</Button>}><div className="metric-detail"><h2>{label}</h2>{children}</div></Popover></section>;
 }
 function metricWindow(hours: number) { const to = new Date(); return { from: new Date(to.getTime() - hours * 3600000).toISOString(), to: to.toISOString() }; }

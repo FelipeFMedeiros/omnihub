@@ -32,7 +32,7 @@ export class ConnectionsService {
       ...(local ? { externalAccountId: `local:${id}`, state: 'ACTIVE' as const, credentialState: 'CONNECTED' as const } : {}) }).returning();
     return safeConnection(row!);
   }
-  private configured() { if (!this.store) throw new HubError(503, 'MELI_NOT_CONFIGURED', 'Configure as chaves e a aplicação no servidor.'); return this.store; }
+  private configured() { if (!this.store) throw new HubError(503, 'MELI_NOT_CONFIGURED', 'A autorização oficial do Mercado Livre ainda não foi habilitada neste Hub. Solicite a configuração ao responsável pelo servidor.'); return this.store; }
   private implemented(row: Connection) { if (row.platform !== 'MERCADO_LIVRE') throw new HubError(501, 'NOT_IMPLEMENTED', 'Canal ainda não implementado.'); }
   private async activeSession(session: AuthenticatedSession) {
     const [row] = await this.db.select({ id: authSessions.id }).from(authSessions).innerJoin(workspaces, eq(workspaces.ownerId, authSessions.userId)).where(and(
@@ -70,9 +70,10 @@ export class ConnectionsService {
     const store = this.configured(), incoming = new URL(requestUrl), expected = new URL(store.settings.redirectUri);
     // The trusted static upstream is allowed for the existing HTTPS tunnel; never trust forwarded headers.
     const hub = new URL(store.settings.publicHubUrl), origins = [expected.origin, hub.origin];
-    // cloudflared can preserve the registered Host on its HTTP loopback upstream.
-    // This is a pinned server-configured host, never an incoming forwarded header.
-    if (hub.protocol === 'http:' && isLoopback(hub.hostname)) origins.push(`http://${expected.host}`);
+    // TLS termination preserves the registered Host on the HTTP upstream, including
+    // when the canonical Hub is HTTPS. Pin that host from operator configuration;
+    // incoming forwarded headers never select an allowed origin.
+    if ((hub.protocol === 'http:' && isLoopback(hub.hostname)) || hub.origin === expected.origin) origins.push(`http://${expected.host}`);
     if (!origins.includes(incoming.origin) || incoming.pathname !== expected.pathname) throw invalid();
     const states = incoming.searchParams.getAll('state');
     if (states.length !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(states[0]!)) throw invalid();

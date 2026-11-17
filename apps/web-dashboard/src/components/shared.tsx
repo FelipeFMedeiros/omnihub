@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode, type FormEvent } from 'react';
-import { Alert, Button, Dialog, EmptyState, ErrorState, Pagination, StatusBadge, useToast, type Tone } from '@omnihub/ui';
+import { Alert, Button, Dialog, EmptyState, ErrorState, Pagination, Skeleton, StatusBadge, useToast, type Tone } from '@omnihub/ui';
 import { RefreshCw } from 'lucide-react';
 import { errorText } from '../api/client';
 import { useSession } from '../auth';
@@ -24,12 +24,17 @@ export function Badge({ value, children }: { value: string | null | undefined; c
 export function PageTitle({ eyebrow, title, description, children }: { eyebrow: string; title: string; description: string; children?: ReactNode }) {
   return <div className="page-heading"><div><p className="oh-overline">{eyebrow}</p><h1>{title}</h1><p className="muted">{description}</p></div>{children}</div>;
 }
-export function QueryState({ query, empty, children }: { query: { data?: unknown; busy: boolean; error?: unknown; stale: boolean; reload: () => void; updatedAt?: number }; empty?: boolean; children: ReactNode }) {
-  if (!query.data && query.busy) return <p role="status" aria-busy="true">Carregando dados do negócio…</p>;
-  if (!query.data && query.error) return <ErrorState headingLevel={2} title="Não foi possível carregar" description={errorText(query.error)} onRetry={query.reload} />;
-  return <>{query.error && <Alert title="Atualização não concluída" tone="danger" action={<Button variant="secondary" onClick={query.reload}>Tentar novamente</Button>}>{errorText(query.error)}</Alert>}{query.stale && <Alert title="Dados possivelmente desatualizados" tone="warning">Última consulta: {dateTime(query.updatedAt)}. Atualize para verificar o estado atual.</Alert>}{query.busy && <p role="status">Atualizando…</p>}{empty ? <EmptyState title="Ainda não há registros" description="Conecte uma loja e cadastre os vínculos dos anúncios com o catálogo canônico. Conectar uma loja não importa produtos nem estoque." /> : children}</>;
+export function QuerySkeleton({ overview = false }: { overview?: boolean }) {
+  return <div className="query-skeleton" role="status" aria-label="Carregando dados do negócio" aria-busy="true">
+    {overview ? <><div className="metric-grid">{Array.from({ length: 4 }, (_, i) => <div className="summary-metric" key={i}><Skeleton className="skeleton-label" /><Skeleton className="skeleton-value" /><Skeleton className="skeleton-label" /></div>)}</div><Skeleton className="skeleton-overview" /><Skeleton className="skeleton-section" /></> : <>{Array.from({ length: 3 }, (_, i) => <Skeleton className="skeleton-row" key={i} />)}</>}
+  </div>;
 }
-export function Refresh({ query }: { query: { busy: boolean; reload: () => void } }) { return <Button variant="secondary" loading={query.busy} onClick={query.reload}><RefreshCw size={16} aria-hidden="true" />Atualizar</Button>; }
+export function QueryState({ query, empty, children, loading }: { query: { data?: unknown; busy: boolean; error?: unknown; stale: boolean; reload: () => void; updatedAt?: number }; empty?: boolean; children: ReactNode; loading?: ReactNode }) {
+  if (!query.data && query.busy) return loading ?? <QuerySkeleton />;
+  if (!query.data && query.error) return <ErrorState headingLevel={2} title="Não foi possível carregar" description={errorText(query.error)} onRetry={query.reload} />;
+  return <div className="query-state" aria-busy={query.busy || undefined}><span className="query-refresh-status" role="status">{query.busy ? 'Atualizando…' : ''}</span>{query.error != null && <Alert title="Atualização não concluída" tone="danger" action={<Button variant="secondary" onClick={query.reload}>Tentar novamente</Button>}>{errorText(query.error)}</Alert>}{query.stale && <Alert title="Dados possivelmente desatualizados" tone="warning">Última consulta: {dateTime(query.updatedAt)}. Atualize para verificar o estado atual.</Alert>}{empty ? <EmptyState title="Ainda não há registros" description="Conecte uma loja e cadastre os vínculos dos anúncios com o catálogo canônico. Conectar uma loja não importa produtos nem estoque." /> : children}</div>;
+}
+export function Refresh({ query }: { query: { busy: boolean; reload: () => void } }) { return <Button variant="secondary" disabled={query.busy} aria-busy={query.busy || undefined} onClick={query.reload}><RefreshCw className={query.busy ? 'oh-spinner' : undefined} size={16} aria-hidden="true" />Atualizar</Button>; }
 export function Pager({ offset, length, limit = 10, onChange, busy = false, context = 'registros' }: { offset: number; length: number; limit?: number; onChange: (offset: number) => void; busy?: boolean; context?: string }) {
   return <Pagination navigationLabel={`Paginação de ${context}`} hasPrevious={!busy && offset > 0} hasNext={!busy && length === limit} onPrevious={() => onChange(Math.max(0, offset - limit))} onNext={() => onChange(offset + limit)} label={length ? `Registros ${offset + 1}–${offset + length} · total não informado` : `Página vazia · posição ${offset} · volte à anterior`} />;
 }

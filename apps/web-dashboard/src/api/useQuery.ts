@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './client';
 
-export function useQuery<T>(path: string | null, pollMs = 0) {
+/** retainKey groups refresh URLs for the same data scope, never other filters/accounts. */
+export function useQuery<T>(path: string | null, pollMs = 0, retainKey?: string) {
   const [version, setVersion] = useState(0);
-  const [state, setState] = useState<{ key: string | null; data?: T; error?: unknown; busy: boolean; updatedAt?: number }>({ key: path, busy: true });
+  const [state, setState] = useState<{ key: string | null; retainKey?: string; data?: T; error?: unknown; busy: boolean; updatedAt?: number }>({ key: path, retainKey, busy: !!path });
   const [now, setNow] = useState(Date.now());
   const sequence = useRef(0);
   const reload = useCallback(() => setVersion(v => v + 1), []);
   useEffect(() => {
-    if (!path) { setState({ key: path, busy: false }); return; }
+    if (!path) { setState({ key: path, retainKey, busy: false }); return; }
     let controller: AbortController | undefined;
     let running = false;
     let disposed = false;
@@ -17,10 +18,14 @@ export function useQuery<T>(path: string | null, pollMs = 0) {
       running = true;
       controller = new AbortController();
       const current = ++sequence.current;
-      setState(s => ({ ...(s.key === path ? s : { key: path }), busy: true }));
+      setState(s => {
+        const keep = s.retainKey === retainKey && (s.key === path || retainKey !== undefined);
+        return { key: path, retainKey, data: keep ? s.data : undefined,
+          error: keep ? s.error : undefined, updatedAt: keep ? s.updatedAt : undefined, busy: true };
+      });
       try {
         const data = await api.get<T>(path, controller.signal);
-        if (!disposed && sequence.current === current) setState({ key: path, data, busy: false, updatedAt: Date.now() });
+        if (!disposed && sequence.current === current) setState({ key: path, retainKey, data, busy: false, updatedAt: Date.now() });
       } catch (error) {
         if (!disposed && sequence.current === current && !(error instanceof DOMException && error.name === 'AbortError')) setState(s => ({ ...s, error, busy: false }));
       } finally { running = false; }
@@ -31,8 +36,9 @@ export function useQuery<T>(path: string | null, pollMs = 0) {
     const wake = () => { if (!document.hidden && navigator.onLine && pollMs) void run(); };
     document.addEventListener('visibilitychange', wake); window.addEventListener('online', wake);
     return () => { disposed = true; sequence.current++; controller?.abort(); clearInterval(timer); document.removeEventListener('visibilitychange', wake); window.removeEventListener('online', wake); };
-  }, [path, version, pollMs]);
-  const matching = state.key === path;
-  return { data: matching ? state.data : undefined, error: matching ? state.error : undefined, busy: matching ? state.busy : true,
-    updatedAt: matching ? state.updatedAt : undefined, stale: matching && !!state.updatedAt && (now - state.updatedAt > Math.max(pollMs * 3, 90000) || !!state.error), reload };
+  }, [path, version, pollMs, retainKey]);
+  const matching = state.key === path && state.retainKey === retainKey;
+  const visible = !!path && state.retainKey === retainKey && (matching || retainKey !== undefined);
+  return { data: visible ? state.data : undefined, error: visible ? state.error : undefined, busy: matching ? state.busy : !!path,
+    updatedAt: visible ? state.updatedAt : undefined, stale: visible && !!state.updatedAt && (now - state.updatedAt > Math.max(pollMs * 3, 90000) || !!state.error), reload };
 }

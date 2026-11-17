@@ -2,9 +2,19 @@
 
 Acesso HTTPS de desenvolvimento e refinamento operacional (TASK016/017):
 [guia de modos, reversão e contratos visuais](docs/integrations/task-016-017.md).
+Quando o túnel mudar, use `bun run docker:origin -PublicOrigin https://SEU-DOMINIO`
+(sem barra final). O Docker integrado carrega seu `runtime.env` privado; alterar
+apenas o `.env` da raiz não atualiza as origens desse ambiente.
+Para habilitar o OAuth do Mercado Livre no Docker com os três valores `MELI_*`
+da aplicação preenchidos no `.env`, execute `bun run docker:meli`.
+O [guia de configuração](docs/integrations/task-015.md#mercado-livre-oficial-no-docker)
+explica os arquivos usados e a preservação das chaves existentes.
 TASK016/017 concluídas após QA independente: 300 testes Bun, 21 web, 41 UI
 e cinco integrados em cada modo Local/HTTPS aprovados. TASK006 conserva
-os gates de revisão do autor e novo OAuth público do Mercado Livre.
+a revisão final do autor; OAuth público com vendedor de teste foi concluído
+pelo autor e corroborado no estado persistido em17/11/2026. O
+[roteiro de validação](docs/integrations/mercado-livre-testes.md) distingue esse
+marco do primeiro pedido oficial, que ainda exige catálogo, vínculo e ERP.
 
 O [design system](packages/ui/README.md) está disponível no catálogo interativo
 em **http://localhost:6006**, com `bun run dev:ui`. Inclui temas claro/escuro,

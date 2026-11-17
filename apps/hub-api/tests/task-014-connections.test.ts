@@ -129,6 +129,24 @@ describe.skipIf(!testDatabaseUrl)('TASK-014 connections, OAuth, encrypted custod
     expect(h.t.grants).toHaveLength(1);
   });
 
+  test('HTTPS canonical callback accepts its pinned HTTP TLS upstream, rejects forwarded host spoofing and replay',async()=>{
+    const h=setup(),auth=await login(),row=await create(h);
+    h.store.settings.publicHubUrl=new URL(settings.redirectUri).origin;
+    h.store.settings.returnUrl=new URL('/connections',settings.redirectUri).toString();
+    const start=await h.service.start(auth.session,row.id),state=new URL(start.authorizationUrl).searchParams.get('state')!;
+    const query=new URLSearchParams({state,code:`code:${accountId()}:synthetic`}).toString();
+    const spoofed=await h.app.handle(new Request(`http://foreign.example.invalid/api/oauth/meli/callback?${query}`,{
+      headers:{'x-forwarded-host':new URL(settings.redirectUri).host,'x-forwarded-proto':'https'},
+    }));
+    expect(spoofed.status).toBe(400);expect(h.t.grants).toHaveLength(0);
+    const upstream=new URL(settings.redirectUri);upstream.protocol='http:';upstream.search=query;
+    const callback=await h.app.handle(new Request(upstream.toString()));
+    expect(callback.status).toBe(303);expect(callback.headers.get('location')).toBe(h.store.settings.returnUrl);
+    expect(callback.headers.get('referrer-policy')).toBe('no-referrer');expect(h.t.grants).toHaveLength(1);
+    expect((await h.service.poll(auth.session,row.id)).attempt?.status).toBe('PENDING');
+    expect((await h.app.handle(new Request(upstream.toString()))).status).toBe(400);expect(h.t.grants).toHaveLength(1);
+  });
+
   test('unrequested, malformed, expired, wrong-host and duplicate-state callbacks never consume code',async()=>{
     const h=setup(),auth=await login(),row=await create(h),start=await h.service.start(auth.session,row.id),state=new URL(start.authorizationUrl).searchParams.get('state')!;
     for(const url of [`${settings.redirectUri}?state=unknown&code=synthetic`,`${settings.redirectUri}?state=${state}&state=${state}&code=synthetic`,`https://evil.invalid/api/oauth/meli/callback?state=${state}&code=synthetic`])await expect(h.service.callback(url)).rejects.toBeDefined();

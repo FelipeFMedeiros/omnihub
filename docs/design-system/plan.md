@@ -4,10 +4,25 @@ type: design-system-plan
 status: active
 version: "0.1.0"
 created_at: "2026-11-02"
-updated_at: "2026-11-03"
+updated_at: "2026-11-17"
 ---
 
 # Omnihub — plano do design system
+
+## Estabilidade no painel operacional — 2026-11-17
+
+No dashboard, usar `Popover` para explicações que não devem expandir a grade
+de métricas e `Skeleton` na carga inicial. Atualizações de dados existentes
+preservam a composição, o foco e a rolagem; indicação de loading não insere
+linhas ou ícones adicionais que alterem as dimensões dos controles. Dados
+retidos conservam horário/escopo e os avisos de falha/desatualização.
+
+O shell operacional usa viewport com rolagem do conteúdo e navegação persistente,
+incluindo acesso ao rodapé da conta em telas menores. Esse comportamento fica
+na composição da aplicação, sem impor altura de viewport a todo exemplo do
+catálogo. O Popover aceita alinhamento opcional, mantendo o padrão centralizado
+para consumidores existentes. A paginação permite quebra de linha dos controles
+quando o espaço ou o texto ampliado exigir.
 
 Diretrizes da fundação visual implementada na TASK-009, antes da integração
 do painel na TASK-006. Tokens e componentes reais estão em `packages/ui`;

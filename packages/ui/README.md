@@ -6,6 +6,10 @@ monorepo e exporta TypeScript fonte para o bundler consumidor.
 
 ## Refinamento TASK017 (aprovado pelo QA)
 
+`Popover` também aceita `align="start" | "center" | "end"` (padrão `center`),
+com contenção nas bordas da tela. O overview usa `start` para manter detalhes
+ancorados ao botão, sem expandir cartões ou avançar sobre a navegação.
+
 `ThemeSelect` conserva export, provider e persistência, agora como grupo de
 radios nativos com Monitor/Sun/Moon e textos Sistema/Claro/Escuro. Setas mudam
 a seleção; foco e estado selecionado são visíveis. Consumidores/testes que

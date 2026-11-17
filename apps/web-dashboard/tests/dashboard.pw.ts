@@ -109,6 +109,7 @@ test('both themes and five widths retain critical data, local JSON scroll, keybo
       await page.goto(route); await page.getByRole('radio', { name: theme === 'dark' ? 'Escuro' : 'Claro', exact:true }).check();
       await expect(page.locator('h1')).toBeVisible(); await page.waitForFunction(() => !document.querySelector('[aria-busy="true"]'));
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1); expect(overflow, `${name} ${theme} ${width}`).toBe(false);
+      expect(await page.locator('#oh-main-content').evaluate(el => el.scrollWidth <= el.clientWidth + 1), `${name} content ${theme} ${width}`).toBe(true);
       const publicText = await page.locator('body').innerText();
       expect(publicText).not.toMatch(/\b\d{11}\b|\b\d{8}\b|@example\./); expect(publicText.includes(credentials.password)).toBe(false);
       if (name === 'inspector' && width < 1440) { await page.getByRole('tab', { name: '2 · IR Canônica' }).click(); expect(new URL(page.url()).searchParams.get('processingId')).toBe(scenario.processingId); await expect(page.getByRole('tabpanel')).toContainText(scenario.processingId); }
@@ -119,7 +120,7 @@ test('both themes and five widths retain critical data, local JSON scroll, keybo
     await page.setViewportSize({ width: 390, height: 844 }); await page.goto('/inventory'); await page.getByRole('radio', { name: theme === 'dark' ? 'Escuro' : 'Claro', exact:true }).check(); await page.getByRole('button', { name: 'Abrir navegação' }).click(); await page.keyboard.press('Escape'); await expect(page.getByRole('button', { name: 'Abrir navegação' })).toBeFocused();
     for (const [route, name] of [['/overview', 'overview'], ['/inventory?sku=SKU-FONTE-600W', 'inventory'], [`/inspector?processingId=${scenario.processingId}`, 'inspector']] as const) {
       await page.goto(route); await expect(page.locator('h1')).toBeVisible(); await page.waitForFunction(() => !document.querySelector('[aria-busy="true"]'));
-      await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; }); expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true); await page.screenshot({ path: `${output}/screenshots/${name}-${theme}-390-text200.png`, fullPage: true });
+      await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; }); expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true); expect(await page.locator('#oh-main-content').evaluate(el => el.scrollWidth <= el.clientWidth + 1), `${name} content ${theme} 200%`).toBe(true); await page.screenshot({ path: `${output}/screenshots/${name}-${theme}-390-text200.png`, fullPage: true });
       await page.evaluate(() => { document.documentElement.style.fontSize = ''; });
     }
     await page.setViewportSize({ width: 1440, height: 1000 });
