@@ -4,6 +4,27 @@ Fundação visual do Omnihub: tokens, componentes React e catálogo Storybook.
 React 19, Tailwind CSS 4, Lucide e primitivas Radix. A biblioteca é privada ao
 monorepo e exporta TypeScript fonte para o bundler consumidor.
 
+## Refinamento TASK017 (aprovado pelo QA)
+
+`ThemeSelect` conserva export, provider e persistência, agora como grupo de
+radios nativos com Monitor/Sun/Moon e textos Sistema/Claro/Escuro. Setas mudam
+a seleção; foco e estado selecionado são visíveis. Consumidores/testes que
+dependiam de `<select>` devem usar os radios, sem duplicar o controle.
+História: `fundamentos-tema--interativo`.
+
+`AppShell.sidebarFooter?: ReactNode` leva o mesmo conteúdo ao rodapé lateral
+e ao menu móvel, sem dependências de conta/HTTP. Exemplo interativo:
+`navegacao--rodape`. `Dialog`/`Drawer` aceitam `onCloseAutoFocus` para aberturas
+controladas sem Trigger e `dismissDisabled` para envio pendente; o chamador
+também deve impedir fechamento por `onOpenChange` enquanto necessário.
+`EmptyState`/`ErrorState.headingLevel?: 1|2|3` adapta a hierarquia ao contexto;
+o padrão 3 é compatível com consumidores existentes. Movimento reduzido cobre
+transições e spinners. Nenhum token de cor foi adicionado nesta rodada.
+
+`UI_TEST_OUTPUT` pode apontar a um diretório absoluto para separar os relatórios
+da rodada atual das evidências históricas. Guia conectado:
+[TASK016/017](../../docs/integrations/task-016-017.md).
+
 ## Abrir e validar
 
 Na raiz, com Bun 1.4+ e Node 20.19+ ou 22.12+ disponível para o Storybook/Vite:

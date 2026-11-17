@@ -1,5 +1,11 @@
 # Omnihub
 
+Acesso HTTPS de desenvolvimento e refinamento operacional (TASK016/017):
+[guia de modos, reversão e contratos visuais](docs/integrations/task-016-017.md).
+TASK016/017 concluídas após QA independente: 300 testes Bun, 21 web, 41 UI
+e cinco integrados em cada modo Local/HTTPS aprovados. TASK006 conserva
+os gates de revisão do autor e novo OAuth público do Mercado Livre.
+
 O [design system](packages/ui/README.md) está disponível no catálogo interativo
 em **http://localhost:6006**, com `bun run dev:ui`. Inclui temas claro/escuro,
 fundamentos da marca, componentes e padrões responsivos. A TASK-009 entrega
@@ -10,8 +16,10 @@ Para executar UI/API/worker na mesma origem com Docker, leia o
 [guia TASK-015](docs/integrations/task-015.md). Na raiz, execute uma vez
 `powershell -NoProfile -File docker/setup.ps1` e depois
 `docker compose --env-file docker/.env.docker -f docker/compose.integrated.yml up -d --build --wait`.
-Abra **http://localhost:3000**. Cadastro normal é vazio; a demonstração sintética
-é opt-in. Esse projeto/volume/configuração são separados do ambiente legado.
+No modo Local, abra **http://localhost:3000**. Para autenticar por um túnel,
+selecione HttpsDev conforme o guia de modos acima e use a origem HTTPS escolhida.
+Cadastro normal é vazio; a demonstração sintética é opt-in. Esse projeto, volume
+e configuração são separados do ambiente legado.
 TASK-015 foi aprovada pelo QA independente: 297 testes Bun, quatro testes de
 navegador e verificações da imagem Docker. A revisão da TASK-006 e seu gate OAuth
 continuam abertos.

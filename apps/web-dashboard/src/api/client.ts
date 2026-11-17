@@ -10,12 +10,23 @@ export function retryDeadline(value: string | null, now = Date.now()): number | 
 }
 export function errorText(error: unknown): string {
   if (!(error instanceof ApiError)) return 'Não foi possível acessar o Hub. Confira a conexão e tente novamente.';
+  if (error.code === 'AUTH_HTTPS_REQUIRED') return 'Este endereço não corresponde ao modo de acesso configurado. Use o endereço local ou peça ao operador para configurar a origem HTTPS do Hub.';
+  if (error.code === 'INVALID_CREDENTIALS') return 'E-mail ou senha inválidos. Confira os dados e tente novamente.';
   if (error.status === 401) return 'Sua sessão terminou. Entre novamente para continuar.';
   if (error.code === 'TURNSTILE_CHALLENGE_FAILED') return 'A verificação de segurança falhou ou venceu. Resolva um novo desafio e envie novamente.';
   if (['ORIGIN_NOT_ALLOWED', 'CSRF_INVALID'].includes(error.code)) return 'A proteção da sessão recusou a ação. Atualize a página e confira o endereço do Hub.';
   if (error.status === 403) return 'Esta sessão não tem autorização para a ação solicitada.';
   if (error.status === 429) return `Limite de solicitações atingido. Tente após ${new Date(error.retryAt ?? Date.now() + 60000).toLocaleTimeString('pt-BR')}.`;
   return error.message;
+}
+
+export function sessionErrorTitle(error: unknown): string {
+  if (!(error instanceof ApiError) || error.status === 0 || error.status >= 500) return 'Hub indisponível';
+  if (error.code === 'AUTH_HTTPS_REQUIRED') return 'Endereço de acesso não configurado';
+  if (['ORIGIN_NOT_ALLOWED', 'CSRF_INVALID'].includes(error.code)) return 'Proteção da sessão';
+  if (error.status === 429) return 'Aguarde para tentar novamente';
+  if (error.status === 403) return 'Acesso não autorizado';
+  return 'Não foi possível consultar a sessão';
 }
 
 /** One transport for the app. No bearer, JWT or external credential ever enters this client. */

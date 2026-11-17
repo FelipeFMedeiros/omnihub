@@ -13,11 +13,13 @@ export function Alert({ title, children, tone = 'info', action }: { title: strin
   return <div className={cx('oh-alert', `oh-tone--${tone}`)} role={tone === 'danger' ? 'alert' : undefined}><Icon size={19} aria-hidden="true" /><div><p className="oh-label">{title}</p>{children && <div className="oh-alert-copy">{children}</div>}{action && <div className="oh-alert-action">{action}</div>}</div></div>;
 }
 export function Skeleton({ className, ...props }: ComponentPropsWithRef<'div'>) { return <div {...props} aria-hidden="true" className={cx('oh-skeleton', className)} />; }
-export function EmptyState({ title = 'Nada por aqui ainda', description, action, icon }: { title?: string; description: string; action?: ReactNode; icon?: ReactNode }) {
-  return <div className="oh-empty"><div className="oh-empty-icon" aria-hidden="true">{icon ?? <PackageOpen size={24} />}</div><h3>{title}</h3><p>{description}</p>{action}</div>;
+export function EmptyState({ title = 'Nada por aqui ainda', description, action, icon, headingLevel = 3 }: { title?: string; description: string; action?: ReactNode; icon?: ReactNode; headingLevel?: 1 | 2 | 3 }) {
+  const Heading = `h${headingLevel}` as 'h1' | 'h2' | 'h3';
+  return <div className="oh-empty"><div className="oh-empty-icon" aria-hidden="true">{icon ?? <PackageOpen size={24} />}</div><Heading>{title}</Heading><p>{description}</p>{action}</div>;
 }
-export function ErrorState({ title = 'Não foi possível carregar', description = 'Verifique sua conexão e tente novamente.', onRetry }: { title?: string; description?: string; onRetry?: () => void }) {
-  return <div className="oh-empty" role="alert"><div className="oh-empty-icon oh-error-icon"><TriangleAlert size={24} aria-hidden="true" /></div><h3>{title}</h3><p>{description}</p>{onRetry && <Button variant="secondary" onClick={onRetry}><RefreshCw size={16} aria-hidden="true" />Tentar novamente</Button>}</div>;
+export function ErrorState({ title = 'Não foi possível carregar', description = 'Verifique sua conexão e tente novamente.', onRetry, headingLevel = 3 }: { title?: string; description?: string; onRetry?: () => void; headingLevel?: 1 | 2 | 3 }) {
+  const Heading = `h${headingLevel}` as 'h1' | 'h2' | 'h3';
+  return <div className="oh-empty" role="alert"><div className="oh-empty-icon oh-error-icon"><TriangleAlert size={24} aria-hidden="true" /></div><Heading>{title}</Heading><p>{description}</p>{onRetry && <Button variant="secondary" onClick={onRetry}><RefreshCw size={16} aria-hidden="true" />Tentar novamente</Button>}</div>;
 }
 interface ToastMessage { title: string; description?: string; tone?: Tone }
 const ToastContext = createContext<(message: ToastMessage) => void>(() => {});

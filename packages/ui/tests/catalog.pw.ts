@@ -33,16 +33,39 @@ test('menu, busca e links do catálogo', async ({ page }) => {
 test('tema persiste e acompanha a preferência do sistema', async ({ page }) => {
   // Persistence is tested without a URL override: shared links may pin a theme.
   await page.goto('/iframe.html?id=visao-geral--inicio&viewMode=story');
-  await expect(page.getByRole('combobox', { name:'Tema da interface' })).toBeVisible();
-  await page.getByRole('combobox', { name:'Tema da interface' }).selectOption('dark');
+  await expect(page.getByRole('group', { name:'Tema da interface' })).toBeVisible();
+  await page.getByRole('radio', { name:'Escuro', exact:true }).click();
+  await expect(page.getByRole('radio', { name:'Escuro', exact:true })).toBeChecked();
   await expect(page.locator('html')).toHaveAttribute('data-theme','dark');
   await page.reload();
   await expect(page.locator('html')).toHaveAttribute('data-theme','dark');
-  await page.getByRole('combobox', { name:'Tema da interface' }).selectOption('system');
+  await page.getByRole('radio', { name:'Sistema', exact:true }).click();
+  await expect(page.getByRole('radio', { name:'Sistema', exact:true })).toBeChecked();
   await page.emulateMedia({ colorScheme:'light' });
   await expect(page.locator('html')).toHaveAttribute('data-theme','light');
   await page.emulateMedia({ colorScheme:'dark' });
   await expect(page.locator('html')).toHaveAttribute('data-theme','dark');
+});
+
+test('tema visual usa setas, foco, rótulos e respeita movimento reduzido', async ({ page }) => {
+  await page.goto('/iframe.html?id=fundamentos-tema--interativo&viewMode=story');
+  const system = page.getByRole('radio', { name:'Sistema', exact:true });
+  await system.click(); await expect(system).toBeChecked(); await system.focus(); await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('radio', { name:'Claro', exact:true })).toBeChecked();
+  await expect(page.locator('html')).toHaveAttribute('data-theme','light');
+  await page.keyboard.press('ArrowRight'); await expect(page.getByRole('radio',{name:'Escuro',exact:true})).toBeFocused();
+  await expect(page.getByRole('status')).toContainText('Escuro');
+  expect(await page.locator('.oh-theme-option > span').first().evaluate(el=>getComputedStyle(el).transitionDuration)).toBe('0s');
+  expect((await new AxeBuilder({page}).analyze()).violations).toEqual([]);
+});
+
+test('rodapé compartilhado mantém ação e feedback no menu móvel', async ({ page }) => {
+  await page.setViewportSize({width:320,height:844}); await story(page,'navegacao--rodape');
+  const menu = page.getByRole('button',{name:'Abrir navegação'}); await menu.click();
+  const dialog=page.getByRole('dialog'); const exit=dialog.getByRole('button',{name:'Sair do exemplo'});
+  await expect(dialog).toContainText('Negócio ilustrativo'); await exit.click(); await expect(exit).toBeDisabled();
+  await expect(dialog.getByRole('status')).toContainText('Saída demonstrada');
+  await page.keyboard.press('Escape'); await expect(menu).toBeFocused();
 });
 
 test('menu do catálogo no celular e controles alteram o componente real', async ({ page }) => {

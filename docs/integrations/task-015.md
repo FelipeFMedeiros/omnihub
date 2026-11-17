@@ -1,5 +1,11 @@
 # TASK-015 — Docker e origem única
 
+Atualização operacional de17/11: a troca explícita/reversível entre Local e
+HttpsDev e a revisão visual estão no [guia TASK016/017](task-016-017.md).
+A imagem TASK015 aprovada continua preservada; a configuração atual seleciona
+imagem própria TASK016/017 e origem HTTPS de desenvolvimento, aprovadas pelo QA.
+As observações de túnel recusado abaixo documentam o perfil loopback da TASK015.
+
 TASK-015 implementada na develop e aprovada pelo QA independente Antigravity
 (Gemini 4 Hydrogen, Medium): 13 critérios aprovados, 297 testes Bun e quatro
 testes Chrome, além de tipagem, build, migrations e ensaios reais Docker.

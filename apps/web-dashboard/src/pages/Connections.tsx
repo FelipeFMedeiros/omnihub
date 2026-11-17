@@ -1,27 +1,28 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Alert, Button, Card, EmptyState, Field, Input, Select } from '@omnihub/ui';
+import { Alert, Button, Card, EmptyState, Field, Select } from '@omnihub/ui';
 import { Link2, Plus, FlaskConical } from 'lucide-react';
 import { api } from '../api/client';
 import type { Attempt, Connection, Destination } from '../api/contracts';
 import { useQuery } from '../api/useQuery';
 import { Badge, dateTime, modeLabel, MutationDialog, number, PageTitle, QueryState, Refresh, type Mutation } from '../components/shared';
+import { AddShopDialog } from '../components/AddShopDialog';
 
 export function Connections() {
   const shops = useQuery<{ data: Connection[] }>('/api/v1/connections', 15000);
   const erps = useQuery<{ data: Destination[] }>('/api/v1/erp-destinations');
   const [mutation, setMutation] = useState<Mutation | null>(null);
+  const [adding, setAdding] = useState(false);
   const navigate = useNavigate();
-  const create = () => setMutation({ title: 'Adicionar loja Mercado Livre', description: 'Escolha o ambiente desta loja. Criar uma conexão não importa catálogo, estoque nem mapeamentos.', submitLabel: 'Criar conexão',
-    fields: <><Field label="Nome da loja" required><Input name="name" required maxLength={120} placeholder="Ex.: Loja principal" /></Field><Field label="Ambiente"><Select name="transportMode" defaultValue="LOCAL_FIXTURE"><option value="LOCAL_FIXTURE">Simulação local · sem API oficial</option><option value="OFFICIAL_TEST_USER">API oficial · vendedor de teste MLB</option></Select></Field><Alert title="API oficial de teste" tone="info">A autorização usa o Mercado Livre e precisa voltar à mesma sessão iniciadora. Credenciais ficam no servidor.</Alert></>,
-    run: (token, data) => api.post('/api/v1/connections', { name: data.get('name'), platform: 'MERCADO_LIVRE', transportMode: data.get('transportMode') }, token), done: shops.reload });
+  const create = () => setAdding(true);
   return <div className="stack page"><PageTitle eyebrow="Lojas e destino" title="Conexões" description="Organize suas lojas por canal e escolha o ERP permitido para o negócio."><Button onClick={create}><Plus size={18} aria-hidden="true" />Adicionar loja</Button></PageTitle>
     <Alert title="Conectar é o primeiro passo" tone="info">Depois de conectar, vincule cada anúncio ao produto canônico em Estoque. Produtos e saldos não são importados automaticamente.</Alert>
     <div className="section-heading"><h2>Suas lojas</h2><Refresh query={shops} /></div><QueryState query={shops}>{shops.data?.data.length === 0 && <EmptyState title="Nenhuma loja conectada" description="Você pode adicionar várias lojas Mercado Livre, cada uma com seu ambiente e histórico." action={<Button onClick={create}>Adicionar primeira loja</Button>} icon={<Link2 />} />}
     <div className="connection-grid">{shops.data?.data.map(shop => <Shop key={shop.id} shop={shop} refresh={shops.reload} mutate={setMutation} inspect={id => navigate(`/inspector?processingId=${encodeURIComponent(id)}`)} />)}</div></QueryState>
-    <Card title="Destino ERP" description="Somente destinos permitidos pelo operador. A interface envia o ID, sem coletar URLs ou segredos." action={<Refresh query={erps} />}><QueryState query={erps}>{!erps.data?.data.length ? <EmptyState title="Nenhum destino ERP permitido" description="Solicite ao operador a configuração de um destino dedicado ao seu negócio." /> : <div className="stack">{erps.data?.data.map(erp => <div className="mapping-row" key={erp.id}><div><h3>{erp.name}</h3><p className="muted">{erp.contract}</p><Badge value={erp.state} /></div><Button variant="secondary" disabled={erp.state === 'ACTIVE'} onClick={() => setMutation({ title: `Selecionar ERP · ${erp.name}`, description: 'O servidor verificará os trabalhos pendentes antes da troca. Execuções existentes conservam seu destino, payload e orçamento de tentativas.', run: token => api.post('/api/v1/erp-destinations/select', { destinationId: erp.id }, token), done: erps.reload })}>{erp.state === 'ACTIVE' ? 'Destino selecionado' : 'Selecionar destino'}</Button></div>)}</div>}</QueryState></Card>
+    <Card title="Destino ERP" description="Escolha entre os destinos permitidos para seu negócio." action={<Refresh query={erps} />}><QueryState query={erps}>{!erps.data?.data.length ? <EmptyState title="Nenhum destino ERP permitido" description="Solicite ao operador a configuração de um destino dedicado ao seu negócio." /> : <div className="stack">{erps.data?.data.map(erp => <div className="mapping-row" key={erp.id}><div><h3>{erp.name}</h3><p className="muted">{erp.contract}</p><Badge value={erp.state} /></div><Button variant="secondary" disabled={erp.state === 'ACTIVE'} onClick={() => setMutation({ title: `Selecionar ERP · ${erp.name}`, description: 'O servidor verificará os trabalhos pendentes antes da troca. Execuções existentes conservam seu destino, payload e orçamento de tentativas.', run: token => api.post('/api/v1/erp-destinations/select', { destinationId: erp.id }, token), done: erps.reload })}>{erp.state === 'ACTIVE' ? 'Destino selecionado' : 'Selecionar destino'}</Button></div>)}</div>}</QueryState></Card>
     <div className="two-columns">{['Amazon', 'Shopee'].map(name => <Card key={name} title={name} description="Expansão futura"><Badge value="NOT_IMPLEMENTED" /><p className="muted">Sem adaptador executável nesta versão. Nenhuma conexão ou simulação disponível.</p></Card>)}</div>
     <MutationDialog key={mutation?.title ?? 'closed'} mutation={mutation} close={() => setMutation(null)} />
+    {adding && <AddShopDialog close={() => setAdding(false)} created={shops.reload} />}
   </div>;
 }
 function Shop({ shop, refresh, mutate, inspect }: { shop: Connection; refresh: () => void; mutate: (m: Mutation) => void; inspect: (id: string) => void }) {

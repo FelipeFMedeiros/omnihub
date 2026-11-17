@@ -1,7 +1,17 @@
 import { describe, expect, test } from 'bun:test';
-import { ApiClient, ApiError, errorText, retryDeadline } from './client';
+import { ApiClient, ApiError, errorText, retryDeadline, sessionErrorTitle } from './client';
 
 describe('dashboard HTTP client', () => {
+  test('session errors preserve configuration, protection, permission, throttling and network distinctions', () => {
+    expect(sessionErrorTitle(new ApiError(403, 'AUTH_HTTPS_REQUIRED', ''))).toBe('Endereço de acesso não configurado');
+    expect(errorText(new ApiError(403, 'AUTH_HTTPS_REQUIRED', ''))).toContain('origem HTTPS');
+    expect(sessionErrorTitle(new ApiError(403, 'CSRF_INVALID', ''))).toBe('Proteção da sessão');
+    expect(sessionErrorTitle(new ApiError(403, 'FORBIDDEN', ''))).toBe('Acesso não autorizado');
+    expect(sessionErrorTitle(new ApiError(429, 'RATE_LIMITED', ''))).toBe('Aguarde para tentar novamente');
+    expect(sessionErrorTitle(new ApiError(0, 'NETWORK_ERROR', ''))).toBe('Hub indisponível');
+    expect(sessionErrorTitle(new ApiError(401, 'UNAUTHENTICATED', ''))).not.toBe('Hub indisponível');
+    expect(errorText(new ApiError(401, 'INVALID_CREDENTIALS', ''))).toContain('E-mail ou senha inválidos');
+  });
   test('integrated client follows the opened origin through relative paths', async () => {
     let target: RequestInfo | URL | undefined;
     const client = new ApiClient('', async input => { target = input; return Response.json({ ok: true }); });

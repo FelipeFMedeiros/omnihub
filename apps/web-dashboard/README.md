@@ -1,5 +1,7 @@
 # Omnihub · dashboard conectado
 
+TASK016/017: [modos Local/HttpsDev, reversão e contratos de interface](../../docs/integrations/task-016-017.md).
+
 React 19, Vite 7, Tailwind 4, Lucide e `@omnihub/ui`. Execute os comandos na raiz
 do monorepo; o lockfile é único. Configuração pública em `.env.example` desta
 aplicação: `VITE_HUB_API_URL` e `VITE_TURNSTILE_SITE_KEY`.

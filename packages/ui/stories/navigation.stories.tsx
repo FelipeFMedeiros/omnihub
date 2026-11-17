@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from '@storybook/react-vite';
 import { useState } from 'react';
-import { Boxes, ChartNoAxesCombined, Workflow } from 'lucide-react';
-import { AppShell, Breadcrumb, Card, Pagination, Tabs } from '../src';
+import { Boxes, ChartNoAxesCombined, LogOut, Workflow } from 'lucide-react';
+import { AppShell, Breadcrumb, Button, Card, Pagination, Tabs } from '../src';
 import { DocPage, Usage } from './docs';
 
 function NavigationDemo() {
@@ -18,3 +18,8 @@ function IndependentPagination() {
   return <DocPage category="Navegação" title="Listas com navegação independente" lead="Dados ilustrativos. Nomeie cada navegação para distinguir as listas com leitor de tela."><Card title="Produtos ilustrativos"><Pagination navigationLabel="Paginação de produtos" label={`Conjunto ${products + 1}`} hasPrevious={products > 0} hasNext={products < 2} onPrevious={() => setProducts(p => p - 1)} onNext={() => setProducts(p => p + 1)} /></Card><Card title="Vínculos ilustrativos"><Pagination navigationLabel="Paginação de vínculos" label={`Conjunto ${mappings + 1}`} hasPrevious={mappings > 0} hasNext={mappings < 2} onPrevious={() => setMappings(p => p - 1)} onNext={() => setMappings(p => p + 1)} /></Card></DocPage>;
 }
 export const PaginacoesIndependentes: StoryObj<typeof meta> = { name: 'Paginações independentes', render: () => <IndependentPagination /> };
+function FooterDemo() {
+  const [busy, setBusy] = useState(false), [complete, setComplete] = useState(false);
+  return <AppShell items={[{id:'overview', label:'Visão geral', icon:<ChartNoAxesCombined size={18} aria-hidden="true" />}]} activeItem="overview" onNavigate={() => {}} sidebarFooter={<div className="oh-stack"><strong>Negócio ilustrativo</strong><span className="oh-hint">Conta sintética do catálogo</span><Button variant="ghost" loading={busy} onClick={() => { setBusy(true); setTimeout(() => { setBusy(false); setComplete(true); }, 500); }}><LogOut size={16} aria-hidden="true" />Sair do exemplo</Button>{complete && <p role="status">Saída demonstrada; nenhuma sessão real foi alterada.</p>}</div>}><Card title="Contexto na navegação"><p>Abra o menu no celular para acessar o mesmo rodapé. O slot recebe conteúdo e ações da aplicação, sem importar conta ou transporte HTTP no pacote UI.</p></Card></AppShell>;
+}
+export const Rodape: StoryObj<typeof meta> = { name: 'Rodapé de conta ilustrativa', render: () => <FooterDemo /> };

@@ -1,7 +1,7 @@
 import { createContext, useContext, useId, type ComponentPropsWithRef, type ReactNode } from 'react';
 import { clsx } from 'clsx';
-import { LoaderCircle } from 'lucide-react';
-import { useTheme, type ThemePreference } from '../theme';
+import { LoaderCircle, Monitor, Moon, Sun } from 'lucide-react';
+import { useTheme } from '../theme';
 import symbol from '../assets/omnihub-symbol.png';
 import signature from '../assets/omnihub-logo.png';
 
@@ -29,9 +29,9 @@ export function Logo({ variant = 'compact', className }: { variant?: 'compact' |
 export function ThemeSelect() {
   const { preference, setPreference } = useTheme();
   const id = useId();
-  return <label className="oh-theme-select" htmlFor={id}><span>Tema</span><select id={id} aria-label="Tema da interface" value={preference} onChange={event => setPreference(event.target.value as ThemePreference)}>
-    <option value="system">Sistema</option><option value="light">Claro</option><option value="dark">Escuro</option>
-  </select></label>;
+  return <fieldset className="oh-theme-select"><legend className="oh-sr-only">Tema da interface</legend>{([
+    ['system', 'Sistema', Monitor], ['light', 'Claro', Sun], ['dark', 'Escuro', Moon],
+  ] as const).map(([value, label, Icon]) => <label key={value} className="oh-theme-option"><input className="oh-theme-input" type="radio" name={id} value={value} checked={preference === value} onChange={() => setPreference(value)} /><span><Icon size={16} aria-hidden="true" /><span className="oh-theme-name">{label}</span></span></label>)}</fieldset>;
 }
 
 const FieldContext = createContext<{ id: string; describedBy?: string; invalid: boolean } | null>(null);

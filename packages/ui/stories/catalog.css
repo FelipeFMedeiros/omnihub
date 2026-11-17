@@ -1,5 +1,6 @@
 .catalog { max-width:1160px; margin:0 auto; padding:40px 40px 64px; color:var(--color-text); font:var(--oh-text-base)/1.6 var(--oh-font-sans); }
-.catalog-header { display:flex; gap:var(--oh-space-6); justify-content:space-between; align-items:start; margin-bottom:var(--oh-space-8); }
+.catalog-header { display:flex; flex-wrap:wrap; gap:var(--oh-space-6); justify-content:space-between; align-items:start; margin-bottom:var(--oh-space-8); }
+.catalog-header > div { flex:1 1 24rem; min-width:0; }
 .catalog-header h1 { font-size:clamp(1.6rem,3vw,2rem); font-weight:600; letter-spacing:-.04em; line-height:1.25; margin:var(--oh-space-2) 0 var(--oh-space-3); }
 .catalog-header .catalog-lead { color:var(--color-text-muted); max-width:66ch; }
 .catalog-kicker { display:flex; align-items:center; gap:var(--oh-space-2); color:var(--color-text-muted); font-size:var(--oh-text-xs); letter-spacing:.12em; text-transform:uppercase; }
