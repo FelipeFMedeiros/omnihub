@@ -108,5 +108,13 @@ Invoke-ListingExpectFailure 'reject-both-attributes-json-and-file' @('-Attribute
 $f12 = New-FixtureFolder 'reject-malformed-attributes-json'
 Invoke-ListingExpectFailure 'reject-malformed-attributes-entry-missing-id' @('-AttributesJson', '[{"value_name":"SemId"}]') $f12
 
+$f13 = New-FixtureFolder 'reject-conflicting-picture-flags'
+Invoke-ListingExpectFailure 'reject-both-picture-url-and-use-app-test-picture' @('-PictureUrl', 'https://example.com/pic.png', '-UseAppTestPicture') $f13
+
+$f14 = New-FixtureFolder 'reject-conflicting-sale-terms-flags'
+$saleTermsFile = Join-Path $f14.Folder 'terms.json'
+[IO.File]::WriteAllText($saleTermsFile, '[{"id":"WARRANTY_TYPE","value_name":"Sem garantia"}]', $utf8)
+Invoke-ListingExpectFailure 'reject-both-sale-terms-json-and-file' @('-SaleTermsJson', '[{"id":"WARRANTY_TYPE","value_name":"Sem garantia"}]', '-SaleTermsFile', $saleTermsFile) $f14
+
 Remove-Item -LiteralPath $root -Recurse -Force
 Write-Output "$passed provisioner & image-backup configuration guard cases passed; no real containers, databases or credentials were used."

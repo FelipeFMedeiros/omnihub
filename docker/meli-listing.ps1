@@ -1,5 +1,5 @@
 ﻿param(
-  [Parameter(Mandatory = $true)][ValidateSet('inspect-seller', 'predict-category', 'inspect-category', 'inspect-item', 'dry-run-publish', 'publish', 'pause')][string]$Action,
+  [Parameter(Mandatory = $true)][ValidateSet('inspect-seller', 'predict-category', 'inspect-category', 'list-items', 'inspect-item', 'dry-run-publish', 'validate-publish', 'publish', 'bind-item', 'pause')][string]$Action,
   [Parameter(Mandatory = $true)][string]$WorkspaceId,
   [Parameter(Mandatory = $true)][string]$OwnerUserId,
   [Parameter(Mandatory = $true)][string]$ConnectionId,
@@ -7,14 +7,28 @@
   [string]$Query = '',
   [string]$CategoryId = '',
   [string]$ItemId = '',
+  [string]$VariationId = '',
   [string]$Sku = 'SKU-MELI-TESTE-01',
   [string]$Title = 'Item de Teste - Por Favor, Não Ofertar',
   [string]$ListingType = 'gold_special',
+  [string]$Condition = '',
   [string]$AttributesJson = '',
   [string]$AttributesFile = '',
+  [string]$SaleTermsJson = '',
+  [string]$SaleTermsFile = '',
+  [string]$ShippingMode = '',
   [string]$PictureUrl = '',
+  [switch]$UseAppTestPicture,
+  [switch]$AllowMissingPictures,
+  [switch]$AllowExistingMapping,
+  [switch]$AllowDuplicateItem,
+  [switch]$SkipValidate,
   [switch]$ConfirmPublish,
   [switch]$ConfirmPause,
+  [string]$StatusFilter = '',
+  [int]$Limit = 0,
+  [int]$Offset = 0,
+  [string]$SyncEnabled = '',
   [string]$ConfigPath = 'docker/.env.docker',
   [string]$ProjectName = ''
 )
@@ -23,6 +37,8 @@ $repo = Split-Path -Parent $PSScriptRoot
 $config = if ([IO.Path]::IsPathRooted($ConfigPath)) { [IO.Path]::GetFullPath($ConfigPath) } else { [IO.Path]::GetFullPath((Join-Path $repo $ConfigPath)) }
 if (!(Test-Path -LiteralPath $config -PathType Leaf)) { throw 'Docker configuration file not found.' }
 if ($AttributesJson -and $AttributesFile) { throw 'Specify either -AttributesJson or -AttributesFile, not both.' }
+if ($SaleTermsJson -and $SaleTermsFile) { throw 'Specify either -SaleTermsJson or -SaleTermsFile, not both.' }
+if ($PictureUrl -and $UseAppTestPicture) { throw 'Specify either -PictureUrl or -UseAppTestPicture, not both.' }
 
 function Resolve-NormalizedAttributesJson([string]$RawJson, [string]$FilePath) {
   $candidate = $RawJson
@@ -59,6 +75,7 @@ function Resolve-NormalizedAttributesJson([string]$RawJson, [string]$FilePath) {
 }
 
 $normalizedAttributesJson = Resolve-NormalizedAttributesJson $AttributesJson $AttributesFile
+$normalizedSaleTermsJson = Resolve-NormalizedAttributesJson $SaleTermsJson $SaleTermsFile
 
 $scriptArgs = @(
   '--action', $Action,
@@ -70,13 +87,26 @@ $scriptArgs = @(
 if ($Query) { $scriptArgs += @('--query', $Query) }
 if ($CategoryId) { $scriptArgs += @('--category', $CategoryId) }
 if ($ItemId) { $scriptArgs += @('--item-id', $ItemId) }
+if ($VariationId) { $scriptArgs += @('--variation-id', $VariationId) }
 if ($Sku) { $scriptArgs += @('--sku', $Sku) }
 if ($Title) { $scriptArgs += @('--title', $Title) }
 if ($ListingType) { $scriptArgs += @('--listing-type', $ListingType) }
+if ($Condition) { $scriptArgs += @('--condition', $Condition) }
 if ($normalizedAttributesJson) { $scriptArgs += @('--attributes-json', $normalizedAttributesJson) }
+if ($normalizedSaleTermsJson) { $scriptArgs += @('--sale-terms-json', $normalizedSaleTermsJson) }
+if ($ShippingMode) { $scriptArgs += @('--shipping-mode', $ShippingMode) }
 if ($PictureUrl) { $scriptArgs += @('--picture-url', $PictureUrl) }
+if ($UseAppTestPicture) { $scriptArgs += '--use-app-test-picture' }
+if ($AllowMissingPictures) { $scriptArgs += '--allow-missing-pictures' }
+if ($AllowExistingMapping) { $scriptArgs += '--allow-existing-mapping' }
+if ($AllowDuplicateItem) { $scriptArgs += '--allow-duplicate-item' }
+if ($SkipValidate) { $scriptArgs += '--skip-validate' }
 if ($ConfirmPublish) { $scriptArgs += '--confirm-publish' }
 if ($ConfirmPause) { $scriptArgs += '--confirm-pause' }
+if ($StatusFilter) { $scriptArgs += @('--status', $StatusFilter) }
+if ($Limit -gt 0) { $scriptArgs += @('--limit', [string]$Limit) }
+if ($Offset -gt 0) { $scriptArgs += @('--offset', [string]$Offset) }
+if ($SyncEnabled) { $scriptArgs += @('--sync-enabled', $SyncEnabled) }
 
 $argsJson = ($scriptArgs | ConvertTo-Json -Compress)
 $argsB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($argsJson))

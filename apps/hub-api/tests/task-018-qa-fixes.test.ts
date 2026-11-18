@@ -21,6 +21,7 @@ import {
 } from '@omnihub/database';
 import { requireTestDatabaseUrl } from '@omnihub/database/testing';
 import {
+  AdapterError,
   decodeLegacyErpOrder,
   emitCanonicalOrderToLegacyErp,
   hashLegacyErpOrder,
@@ -42,11 +43,13 @@ import {
   executeFencedErpReconciliation,
   inspectHubErpCoherence,
 } from '../src/services/business-provisioning.service';
+import { ConnectionCredentialStore } from '../src/services/connection-credentials';
 import { ConnectionRuntime } from '../src/services/connection-runtime';
 import { ConnectionsService } from '../src/services/connections.service';
 import { CredentialCipher } from '../src/services/credential-cipher';
 import { ErpDispatchService } from '../src/services/erp-dispatch.service';
 import { InventoryService } from '../src/services/inventory.service';
+import { executeMeliListingOperatorAction } from '../src/services/meli-listing-ops.service';
 import { OrderIngestionService } from '../src/services/order-ingestion.service';
 import { testDatabaseUrl } from './helpers';
 
@@ -1253,5 +1256,305 @@ describe.skipIf(!testDatabaseUrl)('TASK-018 — Regressões QA (BUG-1A, BUG-1B, 
       if (prevAllowed === undefined) delete process.env.ERP_ALLOWED_ORIGINS;
       else process.env.ERP_ALLOWED_ORIGINS = prevAllowed;
     }
+  });
+
+  test('TASK-018 (Diagnóstico Publicação): executeMeliListingOperatorAction valida list-items, dry-run vs /items/validate (400 cause), asset de imagem do Hub, bloqueio de duplicata e recusa de bind de outro vendedor sob ConnectionCredentialStore', async () => {
+    const sellerId = '3840099111';
+    const appId = '777888999';
+    const setup = await seedProvisionedBusiness('diag-pub', sellerId);
+
+    const realDistLogoPath = fileURLToPath(new URL('../../web-dashboard/dist/assets/omnihub-logo-CX7a0rgN.png', import.meta.url));
+    const realLogoBytes = new Uint8Array(await readFile(realDistLogoPath));
+
+    let sellerItemIds: string[] = [];
+    let validateAttempts = 0;
+    let publishAttempts = 0;
+
+    const meliTransport = async (request: Request): Promise<Response> => {
+      const url = new URL(request.url);
+      if (url.pathname === '/users/me') {
+        return Response.json({
+          id: Number(sellerId),
+          site_id: 'MLB',
+          tags: ['test_user', 'user_product_seller', 'normal'],
+        });
+      }
+      if (url.pathname === '/categories/MLB9198') {
+        return Response.json({
+          id: 'MLB9198',
+          name: 'Outros',
+          settings: {
+            listing_allowed: true,
+            buying_modes: ['auction', 'buy_it_now'],
+            shipping_options: ['carrier', 'custom'],
+            item_conditions: ['new', 'used'],
+            max_pictures_per_item: 12,
+            max_title_length: 60,
+            minimum_price: 0,
+            catalog_domain: 'MLB-TOOL_AND_CONSTRUCTION_SUPPLIES',
+          },
+        });
+      }
+      if (url.pathname === '/categories/MLB9198/attributes') {
+        return Response.json([
+          { id: 'BRAND', name: 'Marca', value_type: 'string', tags: { required: true, catalog_required: true } },
+          { id: 'MODEL', name: 'Modelo', value_type: 'string', tags: { required: true, catalog_required: true } },
+          { id: 'EMPTY_GTIN_REASON', name: 'Motivo de GTIN vazio', value_type: 'list', tags: { conditional_required: true } },
+        ]);
+      }
+      if (url.pathname === `/users/${sellerId}/items/search`) {
+        return Response.json({
+          seller_id: sellerId,
+          results: sellerItemIds,
+          paging: { total: sellerItemIds.length, limit: 20, offset: 0 },
+        });
+      }
+      if (url.pathname === '/items/MLB8889990001') {
+        return Response.json({
+          id: 'MLB8889990001',
+          seller_id: Number(sellerId),
+          family_name: 'Item de Teste - Por Favor, Não Ofertar',
+          category_id: 'MLB9198',
+          status: 'active',
+          price: 10,
+          currency_id: 'BRL',
+          available_quantity: 5,
+          user_product_id: 'MLBU44556677',
+          pictures: [{ id: 'PIC-1' }],
+          attributes: [{ id: 'SELLER_SKU', value_name: setup.sku }],
+        });
+      }
+      if (url.pathname === '/user-products/MLBU44556677/stock') {
+        return new Response(
+          JSON.stringify({ id: 'MLBU44556677', user_id: Number(sellerId), locations: [{ type: 'selling_address', quantity: 5 }] }),
+          { status: 200, headers: { 'x-version': '3' } },
+        );
+      }
+      if (url.pathname === '/items/MLB9990009999') {
+        // Anúncio pertencente a OUTRO vendedor (deve ser recusado no bind-item / inspect-item)
+        return Response.json({
+          id: 'MLB9990009999',
+          seller_id: 777777777,
+          family_name: 'Item de Teste - Por Favor, Não Ofertar',
+          category_id: 'MLB9198',
+          status: 'active',
+          price: 10,
+          currency_id: 'BRL',
+          available_quantity: 5,
+        });
+      }
+      if (url.pathname === '/items/validate' && request.method === 'POST') {
+        validateAttempts++;
+        const body = await request.json() as Record<string, unknown>;
+        if (!Array.isArray(body.pictures) || body.pictures.length === 0) {
+          return Response.json({
+            message: 'body.invalid_fields para APP_USR-leaked-token',
+            error: 'validation_error',
+            status: 400,
+            cause: [{
+              department: 'items',
+              cause_id: 145,
+              type: 'error',
+              code: 'item.pictures.without_main',
+              references: ['item.pictures'],
+              message: 'The pictures field is required in category MLB9198',
+            }],
+          }, { status: 400 });
+        }
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname === '/items' && request.method === 'POST') {
+        publishAttempts++;
+        sellerItemIds = ['MLB8889990001'];
+        return Response.json({
+          id: 'MLB8889990001',
+          seller_id: Number(sellerId),
+          status: 'active',
+          category_id: 'MLB9198',
+          price: 10,
+          currency_id: 'BRL',
+          available_quantity: 5,
+          user_product_id: 'MLBU44556677',
+          permalink: 'https://produto.mercadolivre.com.br/MLB-8889990001-item-de-teste-_JM',
+        }, { status: 201 });
+      }
+      return Response.json({}, { status: 404 });
+    };
+
+    const pictureTransport = async (request: Request): Promise<Response> => {
+      const url = new URL(request.url);
+      if (url.origin === 'https://hub-public.example.com' && url.pathname.startsWith('/assets/omnihub-logo-')) {
+        return new Response(realLogoBytes, { status: 200, headers: { 'Content-Type': 'image/png' } });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const store = new ConnectionCredentialStore(conn.db, cipher, {
+      clientId: appId,
+      clientSecret: 'meli-client-secret-test-value-ok',
+      redirectUri: 'https://hub-public.example.com/api/oauth/meli/callback',
+      publicHubUrl: 'https://hub-public.example.com',
+      returnUrl: 'https://hub-public.example.com/connections',
+      transport: meliTransport,
+    });
+
+    const baseOp = {
+      workspaceId: setup.workspaceId,
+      ownerId: setup.userId,
+      connectionId: setup.connectionId,
+      expectedSellerId: sellerId,
+      sku: setup.sku,
+      categoryId: 'MLB9198',
+      attributes: [
+        { id: 'BRAND', value_name: 'Genérica' },
+        { id: 'MODEL', value_name: 'Item de Teste' },
+        { id: 'EMPTY_GTIN_REASON', value_id: '17055160', value_name: 'O produto não tem código cadastrado' },
+        { id: 'SELLER_SKU', value_name: setup.sku },
+      ],
+      dashboardDistDir: fileURLToPath(new URL('../../web-dashboard/dist', import.meta.url)),
+      pictureTransport,
+    };
+
+    // 1. list-items inicial: nenhum item criado ainda
+    const listBefore = await executeMeliListingOperatorAction(conn.db, store, {
+      ...baseOp,
+      action: 'list-items',
+    }) as { hasExistingMatchingItem: boolean; selectedItem: unknown; items: unknown[] };
+    expect(listBefore.hasExistingMatchingItem).toBe(false);
+    expect(listBefore.selectedItem).toBeNull();
+    expect(listBefore.items).toHaveLength(0);
+
+    // 2. dry-run-publish sem imagem sinaliza missingPictures=true e provesOfficialAcceptance=false mesmo com missingRequiredAttributes=[]
+    const dryRunNoPic = await executeMeliListingOperatorAction(conn.db, store, {
+      ...baseOp,
+      action: 'dry-run-publish',
+    }) as {
+      category: { missingRequiredAttributes: unknown[] };
+      localReadiness: { provesOfficialAcceptance: boolean; missingPictures: boolean; readyForOfficialValidate: boolean };
+    };
+    expect(dryRunNoPic.category.missingRequiredAttributes).toEqual([]);
+    expect(dryRunNoPic.localReadiness.provesOfficialAcceptance).toBe(false);
+    expect(dryRunNoPic.localReadiness.missingPictures).toBe(true);
+    expect(dryRunNoPic.localReadiness.readyForOfficialValidate).toBe(false);
+
+    // 3. validate-publish sem imagem chama POST /items/validate e preserva status 400 + cause item.pictures.without_main (sem invalidar OAuth 401!)
+    let errValidateNoPic: AdapterError | undefined;
+    try {
+      await executeMeliListingOperatorAction(conn.db, store, {
+        ...baseOp,
+        action: 'validate-publish',
+      });
+    } catch (e) {
+      errValidateNoPic = e as AdapterError;
+    }
+    expect(errValidateNoPic).toBeInstanceOf(AdapterError);
+    expect(errValidateNoPic!.status).toBe(400);
+    expect(errValidateNoPic!.diagnostics?.causes[0]?.code).toBe('item.pictures.without_main');
+    expect(JSON.stringify(errValidateNoPic!.diagnostics)).not.toContain('APP_USR-leaked-token');
+    expect(validateAttempts).toBe(1);
+    expect(publishAttempts).toBe(0);
+
+    // Credencial continua CONNECTED / READY após erro 400 de validação
+    const [credAfter400] = await conn.db.select().from(connectionCredentials).where(eq(connectionCredentials.connectionId, setup.connectionId));
+    expect(credAfter400?.phase).toBe('READY');
+    expect(credAfter400?.leaseToken).toBeNull();
+
+    // 4. publish sem imagem é barrado localmente com 422 PICTURE_REQUIRED_BY_CATEGORY antes de qualquer POST /items
+    await expect(
+      executeMeliListingOperatorAction(conn.db, store, {
+        ...baseOp,
+        action: 'publish',
+        confirmPublish: true,
+      }),
+    ).rejects.toMatchObject({ status: 422, code: 'PICTURE_REQUIRED_BY_CATEGORY' });
+    expect(publishAttempts).toBe(0);
+
+    // 5. validate-publish e publish com useAppTestPicture verificam o asset PNG real (1254x1254 >= 500x500), aprovam /items/validate (204) e publicam 1 item
+    const validPlan = await executeMeliListingOperatorAction(conn.db, store, {
+      ...baseOp,
+      action: 'validate-publish',
+      useAppTestPicture: true,
+    }) as {
+      pictureVerification: { width: number; height: number; meetsMinimum500x500: boolean };
+      officialValidation: { valid: boolean; httpStatus: number };
+    };
+    expect(validPlan.pictureVerification.width).toBe(1254);
+    expect(validPlan.pictureVerification.height).toBe(1254);
+    expect(validPlan.pictureVerification.meetsMinimum500x500).toBe(true);
+    expect(validPlan.officialValidation.valid).toBe(true);
+    expect(validPlan.officialValidation.httpStatus).toBe(204);
+    expect(publishAttempts).toBe(0);
+
+    const publishedRes = await executeMeliListingOperatorAction(conn.db, store, {
+      ...baseOp,
+      action: 'publish',
+      useAppTestPicture: true,
+      confirmPublish: true,
+    }) as {
+      published: { id: string; modelUsed: string };
+      inspected: { stockModel: string; sellerSku: string };
+      recommendedSyncEnabled: string;
+    };
+    expect(publishedRes.published.id).toBe('MLB8889990001');
+    expect(publishedRes.published.modelUsed).toBe('user_products_family_name');
+    expect(publishedRes.inspected.stockModel).toBe('user_product_selling_address');
+    expect(publishedRes.inspected.sellerSku).toBe(setup.sku);
+    expect(publishedRes.recommendedSyncEnabled).toBe('Y');
+    expect(publishAttempts).toBe(1);
+
+    // 6. Nova chamada list-items detecta o item existente pelo SKU e bloqueia segunda tentativa de publish com 409 EXISTING_MELI_ITEM_FOUND (publishAttempts continua 1!)
+    const listAfter = await executeMeliListingOperatorAction(conn.db, store, {
+      ...baseOp,
+      action: 'list-items',
+    }) as { hasExistingMatchingItem: boolean; selectedItem: { id: string; sellerSku: string } };
+    expect(listAfter.hasExistingMatchingItem).toBe(true);
+    expect(listAfter.selectedItem.id).toBe('MLB8889990001');
+    expect(listAfter.selectedItem.sellerSku).toBe(setup.sku);
+
+    await expect(
+      executeMeliListingOperatorAction(conn.db, store, {
+        ...baseOp,
+        action: 'publish',
+        useAppTestPicture: true,
+        confirmPublish: true,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'EXISTING_MELI_ITEM_FOUND' });
+    expect(publishAttempts).toBe(1);
+
+    // 7. bind-item recusa item pertencente a outro vendedor (403 ADAPTER_RESOURCE_MISMATCH) e ID sintético (422 SYNTHETIC_ITEM_FORBIDDEN)
+    await expect(
+      executeMeliListingOperatorAction(conn.db, store, {
+        ...baseOp,
+        action: 'bind-item',
+        itemId: 'MLB9990009999',
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'ADAPTER_RESOURCE_MISMATCH' });
+
+    await expect(
+      executeMeliListingOperatorAction(conn.db, store, {
+        ...baseOp,
+        action: 'bind-item',
+        itemId: 'MLB1234567890',
+      }),
+    ).rejects.toMatchObject({ status: 422, code: 'SYNTHETIC_ITEM_FORBIDDEN' });
+
+    expect(await conn.db.select().from(spokeMappings).where(eq(spokeMappings.workspaceId, setup.workspaceId))).toHaveLength(0);
+
+    // 8. bind-item vincula o anúncio verificado do próprio vendedor e reaplicação é idempotente (PRESERVED_EXISTING)
+    const bind1 = await executeMeliListingOperatorAction(conn.db, store, {
+      ...baseOp,
+      action: 'bind-item',
+      itemId: 'MLB8889990001',
+    }) as { action: string; mapping: { externalItemId: string; syncEnabled: string } };
+    expect(bind1.action).toBe('CREATED');
+    expect(bind1.mapping.externalItemId).toBe('MLB8889990001');
+    expect(bind1.mapping.syncEnabled).toBe('Y');
+
+    const bind2 = await executeMeliListingOperatorAction(conn.db, store, {
+      ...baseOp,
+      action: 'bind-item',
+      itemId: 'MLB8889990001',
+    }) as { action: string };
+    expect(bind2.action).toBe('PRESERVED_EXISTING');
   });
 });

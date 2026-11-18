@@ -1,6 +1,18 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { AdapterError, createMeliAuthorization, MeliClient, validateMeliCallback, validateRedirectUri, type AdapterErrorCode, type MeliClientOptions, type MeliTokens } from '../src';
+import {
+  AdapterError,
+  createMeliAuthorization,
+  evaluateMeliPublishReadiness,
+  MeliClient,
+  parseImageDimensions,
+  validateMeliCallback,
+  validateRedirectUri,
+  verifyTestPictureAsset,
+  type AdapterErrorCode,
+  type MeliClientOptions,
+  type MeliTokens,
+} from '../src';
 import enriched from './fixtures/meli-order-enriched.json';
 
 const now = 1_800_000_000_000;
@@ -295,5 +307,399 @@ describe('cliente de leitura com transporte simulado', () => {
     });
     await rejected(failingPost.publishTestItem({ title: 'Item de Teste - Por Favor, Não Ofertar', categoryId: 'MLB3530', price: 10, availableQuantity: 5 }), 'MELI_HTTP_ERROR');
     expect(failPosts).toBe(1);
+  });
+
+  test('TASK-018: diagnóstico estruturado preserva status 400 e causes sanitizados sem vazar tokens/PII em 400/401/403 e sem retry em 5xx/timeout de POST', async () => {
+    const client400 = new MeliClient({
+      ...defaults,
+      transport: async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/users/me') return json({ id: 900000001, site_id: 'MLB', tags: ['test_user', 'user_product_seller'] });
+        if (url.pathname === '/items' && request.method === 'POST') {
+          return json({
+            message: 'body.invalid_fields para token APP_USR-123456789-abcdef-secret e email comprador@teste.com CPF 12345678909',
+            error: 'validation_error',
+            status: 400,
+            secret_internal_dump: 'must-never-appear-in-diagnostics',
+            cause: [
+              {
+                department: 'items',
+                cause_id: 145,
+                type: 'error',
+                code: 'item.pictures.without_main',
+                references: ['item.pictures', 'APP_USR-leaked-in-ref'],
+                message: 'The pictures field is required at https://api.mercadolibre.com/items?access_token=my-secret-token',
+              },
+              {
+                department: 'structured-data',
+                cause_id: 210,
+                type: 'warning',
+                code: 'item.attributes.missing_conditional',
+                references: ['attributes[EMPTY_GTIN_REASON]'],
+                message: 'Conditional attribute recommended for new items',
+              },
+            ],
+          }, 400);
+        }
+        return json({}, 404);
+      },
+    });
+
+    const err400 = await rejected(
+      client400.publishTestItem({
+        title: 'Item de Teste - Por Favor, Não Ofertar',
+        categoryId: 'MLB9198',
+        price: 10,
+        availableQuantity: 5,
+      }),
+      'MELI_HTTP_ERROR',
+    );
+    expect(err400.status).toBe(400);
+    // Mensagem pública permanece genérica
+    expect(err400.message).toBe('Não foi possível concluir a chamada Mercado Livre; confira status e permissões.');
+    expect(err400.diagnostics?.httpStatus).toBe(400);
+    expect(err400.diagnostics?.externalError).toBe('validation_error');
+    expect(err400.diagnostics?.causes).toEqual([
+      {
+        department: 'items',
+        causeId: 145,
+        type: 'error',
+        code: 'item.pictures.without_main',
+        references: ['item.pictures'],
+        message: 'The pictures field is required at [REDACTED_URL]',
+      },
+      {
+        department: 'structured-data',
+        causeId: 210,
+        type: 'warning',
+        code: 'item.attributes.missing_conditional',
+        references: ['attributes[EMPTY_GTIN_REASON]'],
+        message: 'Conditional attribute recommended for new items',
+      },
+    ]);
+    const serialized400 = JSON.stringify({ message: err400.message, diagnostics: err400.diagnostics });
+    expect(serialized400).not.toContain('APP_USR');
+    expect(serialized400).not.toContain('my-secret-token');
+    expect(serialized400).not.toContain('comprador@teste.com');
+    expect(serialized400).not.toContain('12345678909');
+    expect(serialized400).not.toContain('must-never-appear-in-diagnostics');
+
+    // 401 e 403 sanitizam mensagens upstream e descartam texto livre de cause
+    for (const authStatus of [401, 403] as const) {
+      const authClient = new MeliClient({
+        ...defaults,
+        transport: async (request) => {
+          const url = new URL(request.url);
+          if (url.pathname === '/oauth/token') return json(grant, 200);
+          if (url.pathname === '/users/me') return json({ id: 900000001, site_id: 'MLB', tags: ['test_user', 'user_product_seller'] });
+          if (url.pathname === '/items' && request.method === 'POST') {
+            return json({
+              error: authStatus === 401 ? 'not_authenticated' : 'forbidden',
+              code: 'PA_UNAUTHORIZED_RESULT_FROM_POLICIES',
+              message: 'Rejected header Authorization: Bearer APP_USR-999999-top-secret client_secret= raw-secret-val',
+              cause: [{ department: 'auth', code: 'unauthorized_scopes', message: 'Token TG-654321-secret lacks write scope' }],
+            }, authStatus);
+          }
+          return json({}, 404);
+        },
+      });
+      const authErr = await rejected(
+        authClient.publishTestItem({ title: 'Item de Teste - Por Favor, Não Ofertar', categoryId: 'MLB9198', price: 10, availableQuantity: 5 }),
+        'MELI_HTTP_ERROR',
+      );
+      expect(authErr.status).toBe(authStatus);
+      expect(authErr.message).toBe('Não foi possível concluir a chamada Mercado Livre; confira status e permissões.');
+      expect(authErr.diagnostics?.httpStatus).toBe(authStatus);
+      expect(authErr.diagnostics?.externalCode).toBe('PA_UNAUTHORIZED_RESULT_FROM_POLICIES');
+      expect(authErr.diagnostics?.externalMessage).toBe(
+        authStatus === 401 ? 'Autenticação recusada pelo Mercado Livre (401).' : 'Acesso negado pela política do Mercado Livre (403).',
+      );
+      expect(authErr.diagnostics?.causes[0]?.code).toBe('unauthorized_scopes');
+      expect(authErr.diagnostics?.causes[0]?.message).toBeUndefined();
+      const dumped = JSON.stringify({ message: authErr.message, diagnostics: authErr.diagnostics });
+      expect(dumped).not.toContain('APP_USR');
+      expect(dumped).not.toContain('TG-654321');
+      expect(dumped).not.toContain('raw-secret-val');
+    }
+
+    // Timeout em POST /items e POST /items/validate aborta na 1ª tentativa sem repetir o POST
+    let postTimeoutAttempts = 0;
+    let validateTimeoutAttempts = 0;
+    const timeoutPostClient = new MeliClient({
+      ...defaults,
+      timeoutMs: 10,
+      transport: async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/users/me') return json({ id: 900000001, site_id: 'MLB', tags: ['test_user', 'user_product_seller'] });
+        return new Promise<Response>((_resolve, reject) => {
+          if (url.pathname === '/items/validate') validateTimeoutAttempts++;
+          if (url.pathname === '/items') postTimeoutAttempts++;
+          request.signal.addEventListener('abort', () => reject(new Error('POST timed out with secret=xyz')), { once: true });
+        });
+      },
+    });
+    const timeoutValidateErr = await rejected(
+      timeoutPostClient.validateTestItem({ title: 'Item de Teste - Por Favor, Não Ofertar', categoryId: 'MLB9198', price: 10, availableQuantity: 5 }),
+      'MELI_NETWORK_ERROR',
+    );
+    expect(validateTimeoutAttempts).toBe(1);
+    expect(timeoutValidateErr.status).toBe(503);
+    expect(timeoutValidateErr.message).not.toContain('secret=xyz');
+
+    await rejected(
+      timeoutPostClient.publishTestItem({ title: 'Item de Teste - Por Favor, Não Ofertar', categoryId: 'MLB9198', price: 10, availableQuantity: 5 }),
+      'MELI_NETWORK_ERROR',
+    );
+    expect(postTimeoutAttempts).toBe(1);
+  });
+
+  test('TASK-018: listSellerItems, validateTestItem, evaluateMeliPublishReadiness e bloqueio de duplicata / outro vendedor', async () => {
+    // 1. Recusa lista quando search envelope ou item retornado pertence a outro vendedor
+    const foreignItemClient = new MeliClient({
+      ...defaults,
+      transport: async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/users/me') return json({ id: 900000001, site_id: 'MLB', tags: ['test_user', 'user_product_seller'] });
+        if (url.pathname === '/users/900000001/items/search') {
+          return json({ seller_id: '900000001', results: ['MLB555000111'], paging: { total: 1, limit: 10, offset: 0 } });
+        }
+        if (url.pathname === '/items/MLB555000111') {
+          return json({ id: 'MLB555000111', seller_id: 900000999, status: 'active', price: 10, available_quantity: 5 });
+        }
+        return json({}, 404);
+      },
+    });
+    const mismatchErr = await rejected(foreignItemClient.listSellerItems({ sellerSku: 'SKU-MELI-TESTE-01' }), 'ADAPTER_RESOURCE_MISMATCH');
+    expect(mismatchErr.status).toBe(403);
+    await rejected(foreignItemClient.inspectItem('MLB555000111'), 'ADAPTER_RESOURCE_MISMATCH');
+
+    // Paginação fora dos limites seguros é recusada antes de HTTP
+    await rejected(foreignItemClient.listSellerItems({ limit: 0 }), 'ADAPTER_INVALID_PAYLOAD');
+    await rejected(foreignItemClient.listSellerItems({ limit: 25 }), 'ADAPTER_INVALID_PAYLOAD');
+    await rejected(foreignItemClient.listSellerItems({ offset: 101 }), 'ADAPTER_INVALID_PAYLOAD');
+
+    // 2. Caso sem anúncios vs caso com mesmo SKU já existente bloqueando repetição de POST /items
+    let existingItems: string[] = [];
+    let validateCalls = 0;
+    let publishCalls = 0;
+    let failValidationWithoutPic = true;
+
+    const lifecycleClient = new MeliClient({
+      ...defaults,
+      transport: async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/users/me') return json({ id: 900000001, site_id: 'MLB', tags: ['test_user', 'user_product_seller'] });
+        if (url.pathname === '/categories/MLB9198') {
+          return json({
+            id: 'MLB9198',
+            name: 'Outros',
+            settings: {
+              listing_allowed: true,
+              buying_modes: ['auction', 'buy_it_now'],
+              shipping_options: ['carrier', 'custom'],
+              item_conditions: ['new', 'used'],
+              max_pictures_per_item: 12,
+              max_title_length: 60,
+              minimum_price: 0,
+              catalog_domain: 'MLB-TOOL_AND_CONSTRUCTION_SUPPLIES',
+            },
+          });
+        }
+        if (url.pathname === '/categories/MLB9198/attributes') {
+          return json([
+            { id: 'BRAND', name: 'Marca', value_type: 'string', tags: { required: true, catalog_required: true } },
+            { id: 'MODEL', name: 'Modelo', value_type: 'string', tags: { required: true, catalog_required: true } },
+            { id: 'EMPTY_GTIN_REASON', name: 'Motivo de GTIN vazio', value_type: 'list', tags: { conditional_required: true } },
+          ]);
+        }
+        if (url.pathname === '/users/900000001/items/search') {
+          return json({ seller_id: '900000001', results: existingItems, paging: { total: existingItems.length, limit: 20, offset: 0 } });
+        }
+        if (url.pathname === '/items/MLB1122334455') {
+          return json({
+            id: 'MLB1122334455',
+            seller_id: 900000001,
+            family_name: 'Item de Teste - Por Favor, Não Ofertar',
+            category_id: 'MLB9198',
+            status: 'active',
+            price: 10,
+            currency_id: 'BRL',
+            available_quantity: 5,
+            user_product_id: 'MLBU99887766',
+            pictures: [{ id: 'PIC1' }],
+            attributes: [{ id: 'SELLER_SKU', value_name: 'SKU-MELI-TESTE-01' }],
+          });
+        }
+        if (url.pathname === '/user-products/MLBU99887766/stock') {
+          return json({ id: 'MLBU99887766', user_id: 900000001, locations: [{ type: 'selling_address', quantity: 5 }] }, 200, { 'x-version': '1' });
+        }
+        if (url.pathname === '/items/validate' && request.method === 'POST') {
+          validateCalls++;
+          const body = await request.json() as Record<string, unknown>;
+          if (failValidationWithoutPic && !Array.isArray(body.pictures)) {
+            return json({
+              message: 'body.invalid_fields',
+              error: 'validation_error',
+              status: 400,
+              cause: [{ department: 'items', cause_id: 145, type: 'error', code: 'item.pictures.without_main', references: ['item.pictures'], message: 'The pictures field is required' }],
+            }, 400);
+          }
+          return new Response(null, { status: 204 });
+        }
+        if (url.pathname === '/items' && request.method === 'POST') {
+          publishCalls++;
+          existingItems = ['MLB1122334455'];
+          return json({
+            id: 'MLB1122334455',
+            seller_id: 900000001,
+            status: 'active',
+            category_id: 'MLB9198',
+            price: 10,
+            currency_id: 'BRL',
+            available_quantity: 5,
+            user_product_id: 'MLBU99887766',
+          }, 201);
+        }
+        return json({}, 404);
+      },
+    });
+
+    // Lista vazia inicialmente
+    const emptySearch = await lifecycleClient.listSellerItems({ sellerSku: 'SKU-MELI-TESTE-01' });
+    expect(emptySearch.items).toEqual([]);
+    expect(emptySearch.matchingItems).toEqual([]);
+    expect(emptySearch.selectedItem).toBeNull();
+
+    // Readiness local distingue missingRequiredAttributes=[] de falta de pictures / GTIN condicional
+    const [caps, cat] = await Promise.all([
+      lifecycleClient.inspectSellerCapabilities(),
+      lifecycleClient.inspectCategory('MLB9198'),
+    ]);
+    const readinessWithoutPic = evaluateMeliPublishReadiness({
+      title: 'Item de Teste - Por Favor, Não Ofertar',
+      categoryId: 'MLB9198',
+      price: 10,
+      availableQuantity: 5,
+      attributes: [
+        { id: 'BRAND', value_name: 'Genérica' },
+        { id: 'MODEL', value_name: 'Item de Teste' },
+        { id: 'EMPTY_GTIN_REASON', value_id: '17055160', value_name: 'O produto não tem código cadastrado' },
+        { id: 'SELLER_SKU', value_name: 'SKU-MELI-TESTE-01' },
+      ],
+    }, caps, cat);
+    expect(readinessWithoutPic.provesOfficialAcceptance).toBe(false);
+    expect(readinessWithoutPic.missingRequiredAttributes).toEqual([]);
+    expect(readinessWithoutPic.missingConditionalGtinOrReason).toBe(false);
+    expect(readinessWithoutPic.missingPictures).toBe(true);
+    expect(readinessWithoutPic.readyForOfficialValidate).toBe(false);
+
+    // POST /items/validate sem foto retorna valid=false com cause item.pictures.without_main (sem criar anúncio)
+    const invalidRes = await lifecycleClient.validateTestItem({
+      title: 'Item de Teste - Por Favor, Não Ofertar',
+      categoryId: 'MLB9198',
+      price: 10,
+      availableQuantity: 5,
+      attributes: [{ id: 'BRAND', value_name: 'Genérica' }, { id: 'MODEL', value_name: 'Item de Teste' }],
+    });
+    expect(invalidRes.valid).toBe(false);
+    expect(invalidRes.httpStatus).toBe(400);
+    expect(invalidRes.diagnostics?.causes[0]?.code).toBe('item.pictures.without_main');
+    expect(publishCalls).toBe(0);
+
+    // Com foto HTTPS válida, POST /items/validate (204 No Content) aprova e publishTestItem publica 1 anúncio
+    const validRes = await lifecycleClient.validateTestItem({
+      title: 'Item de Teste - Por Favor, Não Ofertar',
+      categoryId: 'MLB9198',
+      price: 10,
+      availableQuantity: 5,
+      pictureUrls: ['https://hub.example.com/assets/omnihub-logo-CX7a0rgN.png'],
+      attributes: [
+        { id: 'BRAND', value_name: 'Genérica' },
+        { id: 'MODEL', value_name: 'Item de Teste' },
+        { id: 'EMPTY_GTIN_REASON', value_id: '17055160' },
+        { id: 'SELLER_SKU', value_name: 'SKU-MELI-TESTE-01' },
+      ],
+    });
+    expect(validRes.valid).toBe(true);
+    expect(validRes.httpStatus).toBe(204);
+
+    const createdItem = await lifecycleClient.publishTestItem({
+      title: 'Item de Teste - Por Favor, Não Ofertar',
+      categoryId: 'MLB9198',
+      price: 10,
+      availableQuantity: 5,
+      pictureUrls: ['https://hub.example.com/assets/omnihub-logo-CX7a0rgN.png'],
+      attributes: [
+        { id: 'BRAND', value_name: 'Genérica' },
+        { id: 'MODEL', value_name: 'Item de Teste' },
+        { id: 'EMPTY_GTIN_REASON', value_id: '17055160' },
+        { id: 'SELLER_SKU', value_name: 'SKU-MELI-TESTE-01' },
+      ],
+      checkExistingBeforePublish: true,
+      expectedSku: 'SKU-MELI-TESTE-01',
+      validateBeforePost: true,
+    });
+    expect(createdItem.id).toBe('MLB1122334455');
+    expect(publishCalls).toBe(1);
+
+    // Nova consulta encontra o anúncio existente pelo SKU e impede segunda publicação (publishCalls permanece 1)
+    const foundSearch = await lifecycleClient.listSellerItems({ sellerSku: 'SKU-MELI-TESTE-01' });
+    expect(foundSearch.matchingItems.length).toBe(1);
+    expect(foundSearch.selectedItem?.id).toBe('MLB1122334455');
+    expect(foundSearch.selectedItem?.sellerSku).toBe('SKU-MELI-TESTE-01');
+    expect(foundSearch.selectedItem?.stockModel).toBe('user_product_selling_address');
+
+    const dupErr = await rejected(
+      lifecycleClient.publishTestItem({
+        title: 'Item de Teste - Por Favor, Não Ofertar',
+        categoryId: 'MLB9198',
+        price: 10,
+        availableQuantity: 5,
+        pictureUrls: ['https://hub.example.com/assets/omnihub-logo-CX7a0rgN.png'],
+        checkExistingBeforePublish: true,
+        expectedSku: 'SKU-MELI-TESTE-01',
+      }),
+      'ADAPTER_INVALID_CONTEXT',
+    );
+    expect(dupErr.status).toBe(409);
+    expect(publishCalls).toBe(1);
+  });
+
+  test('TASK-018: parseImageDimensions e verifyTestPictureAsset exigem HTTPS e dimensões mínimas 500x500 px', async () => {
+    function makePngHeader(width: number, height: number): Uint8Array {
+      const buf = new Uint8Array(32);
+      buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+      buf.set([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 8);
+      const view = new DataView(buf.buffer);
+      view.setUint32(16, width, false);
+      view.setUint32(20, height, false);
+      buf[24] = 8;
+      buf[25] = 2;
+      return buf;
+    }
+
+    expect(parseImageDimensions(makePngHeader(1254, 1254))).toEqual({
+      format: 'png',
+      width: 1254,
+      height: 1254,
+      colorType: 2,
+    });
+
+    await rejected(verifyTestPictureAsset('http://insecure.example.com/pic.png'), 'ADAPTER_INVALID_PAYLOAD');
+    await rejected(verifyTestPictureAsset('https://user:pass@example.com/pic.png'), 'ADAPTER_INVALID_PAYLOAD');
+
+    await rejected(
+      verifyTestPictureAsset('https://hub.example.com/small.png', async () => new Response(makePngHeader(400, 400), { status: 200, headers: { 'Content-Type': 'image/png' } })),
+      'ADAPTER_INVALID_PAYLOAD',
+    );
+
+    const verified = await verifyTestPictureAsset(
+      'https://hub.example.com/assets/omnihub-logo-CX7a0rgN.png',
+      async () => new Response(makePngHeader(1254, 1254), { status: 200, headers: { 'Content-Type': 'image/png' } }),
+    );
+    expect(verified.width).toBe(1254);
+    expect(verified.height).toBe(1254);
+    expect(verified.meetsMinimum500x500).toBe(true);
+    expect(verified.meetsRecommended1200x1200).toBe(true);
   });
 });
