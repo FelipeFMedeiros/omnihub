@@ -1,8 +1,8 @@
 import { requireConnection, requireDestination, type WorkspaceContext } from '../services/context';
 import { approvedErpOrigin } from '../config/erp-target';
 import { Elysia, t } from 'elysia';
-import { MeliNotificationSchema, validateSpokeMapping, verifyInternalBody } from '@omnihub/marketplace-adapters';
-import { connections as connectionTable, erpDestinations, products, spokeMappings, type Database } from '@omnihub/database';
+import { MeliNotificationSchema, verifyInternalBody } from '@omnihub/marketplace-adapters';
+import { connections as connectionTable, erpDestinations, products, type Database } from '@omnihub/database';
 import { and, eq } from 'drizzle-orm';
 import type { PipelineRuntime } from '../config/runtime';
 import { HubError } from '../errors';
@@ -31,7 +31,8 @@ const jobDiagnosticsSchema = t.Object({
   causes: t.Array(jobDiagnosticCauseSchema),
 });
 const jobSchema = t.Object({ connectionId: t.String(), id: t.String(), orderId: nullableString, source: t.String(), transportMode: t.String(), externalOrderId: t.String(), state: t.String(), outcome: nullableString, errorCode: nullableString, diagnostics: t.Nullable(jobDiagnosticsSchema), receiptCount: t.Number(), createdAt: t.String(), finishedAt: nullableString });
-const mappingBody = t.Object({ connectionId: t.String({ format: 'uuid' }), productId: t.String({ format: 'uuid' }), marketplace: t.Literal('MERCADO_LIVRE'), externalItemId: t.String({ minLength: 1, maxLength: 150 }), externalVariantId: t.Optional(t.String({ maxLength: 100 })), syncEnabled: t.Union([t.Literal('Y'),t.Literal('N')]) });
+const mappingBody = t.Object({ connectionId: t.String({ format: 'uuid' }), productId: t.String({ format: 'uuid' }), marketplace: t.Literal('MERCADO_LIVRE'), externalItemId: t.String({ minLength: 1, maxLength: 150 }), externalVariantId: t.Optional(t.String({ maxLength: 100 })), syncEnabled: t.Union([t.Literal('Y'),t.Literal('N')]) }, { additionalProperties: false });
+const mappingSyncBody = t.Object({ syncEnabled: t.Union([t.Literal('Y'), t.Literal('N')]) }, { additionalProperties: false });
 const stockMovementBody = t.Object({movementId:t.String({format:'uuid'}),sku:t.String({minLength:1,maxLength:100}),quantity:t.Integer({minimum:1,maximum:2147483647})});
 export function requireAdmin(request: Request, token: string) {
   requireOperator(request, token);
@@ -77,6 +78,15 @@ export function pipelineRoutes(db: Database, runtime: PipelineRuntime, scope: (r
     return { accepted: true, movementId: value.movementId };
   };
   return new Elysia().model({MeliNotification:MeliNotificationSchema,ErpStockMovement:stockMovementBody})
+    .onTransform(({ request, body }) => {
+      if (!['POST', 'PATCH'].includes(request.method) || !body || typeof body !== 'object' || Array.isArray(body)) return;
+      const path = new URL(request.url).pathname.replace(/\/+$/, '');
+      if (request.method === 'POST' && path === '/api/v1/dashboard/mappings') {
+        if (Object.keys(body).some(k => !Object.hasOwn(mappingBody.properties, k))) throw new HubError(422, 'VALIDATION_ERROR', 'Parâmetros incompatíveis com o contrato da API.');
+      } else if (request.method === 'PATCH' && /^\/api\/v1\/dashboard\/mappings\/[^/]+\/sync$/.test(path)) {
+        if (Object.keys(body).some(k => !Object.hasOwn(mappingSyncBody.properties, k))) throw new HubError(422, 'VALIDATION_ERROR', 'Parâmetros incompatíveis com o contrato da API.');
+      }
+    })
     .post('/api/oauth/meli/start', ({ request }) => { admin(request); if (!runtime.oauth) throw new HubError(503, 'MELI_NOT_CONFIGURED', 'Configure OAuth Mercado Livre.'); return runtime.oauth.start(); }, {
       response: { 200: t.Object({ authorizationUrl: t.String(), expiresAt: t.String() }) }, detail: { tags: ['OAuth'], security: [{ bearerAuth: [] }] },
     })
@@ -118,20 +128,16 @@ export function pipelineRoutes(db: Database, runtime: PipelineRuntime, scope: (r
         transformations: t.Array(t.Object({ id: t.String(), label: t.String(), description: t.String(), paths: t.Object({ raw: t.Array(t.String()), canonical: t.Array(t.String()), erp: t.Array(t.String()) }) })), redacted: t.Boolean(), timingScope: t.String(),
         attempts: t.Array(t.Object({ ordinal: t.Number(), httpStatus: t.Nullable(t.Number()), outcome: t.String(), durationMs: t.Nullable(t.Number()), startedAt: t.String(), finishedAt: nullableString })) }) }, detail: { tags: ['Dashboard'], security: [{ sessionCookie: [] }, { bearerAuth: [], workspaceTarget: [] }] },
     })
-    .get('/api/v1/dashboard/mappings', ({ request, query }) => { return ops(request).mappings(query.limit ?? 50, query.offset ?? 0); }, { query: pagination, response: { 200: listSchema(t.Object({ id: t.String(), workspaceId: t.String(), connectionId: t.String(), productId: t.String(), marketplace: t.String(), externalItemId: t.String(), externalVariantId: t.String(), externalSku: nullableString, syncEnabled: t.String(), lastSyncedAt: nullableString, lastSyncError: nullableString, lastSyncQuantity: t.Nullable(t.Number()), sku: t.String(), implementation: t.String() })) }, detail: { tags: ['Dashboard'], security: [{ sessionCookie: [] }, { bearerAuth: [], workspaceTarget: [] }] } })
+    .get('/api/v1/dashboard/mappings', ({ request, query }) => { return ops(request).mappings(query.limit ?? 50, query.offset ?? 0); }, { query: pagination, response: { 200: listSchema(t.Object({ id: t.String(), workspaceId: t.String(), connectionId: t.String(), productId: t.String(), marketplace: t.String(), externalItemId: t.String(), externalVariantId: t.String(), externalSku: nullableString, syncEnabled: t.String(), provenanceSource: t.String(), lastSyncedAt: nullableString, lastSyncError: nullableString, lastSyncQuantity: t.Nullable(t.Number()), createdAt: t.String(), updatedAt: t.String(), sku: t.String(), productStatus: t.String(), implementation: t.String() })) }, detail: { tags: ['Dashboard'], security: [{ sessionCookie: [] }, { bearerAuth: [], workspaceTarget: [] }] } })
     .post('/api/v1/dashboard/mappings', async ({ request, body, status }) => {
-      const context = scope(request);
-      const connection = await requireConnection(db, { ...context, connectionId: body.connectionId }, body.marketplace);
-      if (connection?.transportMode === 'OFFICIAL_TEST_USER' && (body.externalItemId === 'MLB1234567890' || /^sandbox-/i.test(body.externalItemId))) {
-        throw new HubError(422, 'SYNTHETIC_ITEM_FORBIDDEN', 'Identificador sintético de demonstração não pode ser vinculado a conexão oficial.');
-      }
-      const [product] = await db.select().from(products).where(and(eq(products.workspaceId, context.workspaceId), eq(products.id, body.productId)));
-      if (!product) throw new HubError(404, 'CANONICAL_PRODUCT_NOT_FOUND', 'Produto não encontrado.');
-      validateSpokeMapping(body.marketplace,{...body,externalVariantId:body.externalVariantId ?? '',sku:product.sku},connection?.transportMode);
-      const [mapping] = await db.insert(spokeMappings).values({ ...body, workspaceId: context.workspaceId, externalVariantId: body.externalVariantId ?? '' }).onConflictDoNothing().returning();
-      if (!mapping) throw new HubError(409, 'SPOKE_MAPPING_CONFLICT', 'Anúncio/variação já mapeado.');
-      return status(201, { id: mapping.id });
+      return status(201, await ops(request).createMapping(body));
     }, { body: mappingBody, response: { 201: t.Object({ id: t.String() }) }, detail: { tags: ['Dashboard'], security: [{ sessionCookie: [], csrfHeader: [], turnstileHeader: [] }, { bearerAuth: [], workspaceTarget: [] }] } })
+    .patch('/api/v1/dashboard/mappings/:id/sync', ({ request, params, body }) => ops(request).setMappingSync(params.id, body.syncEnabled), {
+      params: t.Object({ id: t.String({ format: 'uuid' }) }),
+      body: mappingSyncBody,
+      response: { 200: t.Object({ id: t.String(), syncEnabled: t.Union([t.Literal('Y'), t.Literal('N')]), updatedAt: t.String() }) },
+      detail: { tags: ['Dashboard'], security: [{ sessionCookie: [], csrfHeader: [], turnstileHeader: [] }, { bearerAuth: [], workspaceTarget: [] }], summary: 'Ativar ou desativar sincronização de saldo de um vínculo sem apagar o anúncio externo' },
+    })
     .get('/api/v1/dashboard/metrics', ({ request, query }) => { const to = query.to ? new Date(query.to) : new Date(); return ops(request).metrics(query.from ? new Date(query.from) : new Date(to.getTime()-86400000), to); }, {
       query: t.Object({ from: t.Optional(t.String({ format: 'date-time' })), to: t.Optional(t.String({ format: 'date-time' })) }),
       response: { 200: t.Object({ from: t.String(), to: t.String(), collectedAt: t.String(), windowBasis: t.String(), acceptedOrders: t.Number(), receivedNotifications: t.Number(), duplicateReceipts: t.Number(), duplicateOrders: t.Number(), stockRejections: t.Number(), failedProcessings: t.Number(), rejectedProcessings: t.Number(), technicalFailures: t.Number(),

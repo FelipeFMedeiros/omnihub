@@ -20,8 +20,31 @@ export const CanonicalOrderStatusSchema = Type.Union([
   Type.Literal('SHIPPED'), Type.Literal('DELIVERED'), Type.Literal('CANCELLED'),
 ]);
 
+export const ProductStatusSchema = Type.Union([
+  Type.Literal('DRAFT'), Type.Literal('ACTIVE'), Type.Literal('ARCHIVED'),
+]);
+
+export const CatalogProvenanceSourceSchema = Type.Union([
+  Type.Literal('HUB_MANUAL'), Type.Literal('CONNECTION'), Type.Literal('ERP'),
+]);
+
+export const PrimaryReferenceKindSchema = Type.Union([
+  Type.Literal('CONNECTION'), Type.Literal('ERP'),
+]);
+
+export const StockAuthorityPolicySchema = Type.Union([
+  Type.Literal('HUB'), Type.Literal('ERP'),
+]);
+
+export const CatalogProvenanceSchema = Type.Object({
+  source: CatalogProvenanceSourceSchema,
+  sourceId: Type.Union([uuid(), Type.Null()]),
+  externalRef: Type.Union([Type.String({ minLength: 1, maxLength: 150 }), Type.Null()]),
+  recordedAt: Type.Date(),
+}, strict);
+
 export const StockMovementReasonSchema = Type.Union([
-  Type.Literal('SALE'), Type.Literal('CANCELLATION'),
+  Type.Literal('INITIAL_BASELINE'), Type.Literal('SALE'), Type.Literal('CANCELLATION'),
   Type.Literal('ERP_SYNC'), Type.Literal('MANUAL_ADJUST'), Type.Literal('FULFILLMENT'),
 ]);
 
@@ -67,11 +90,19 @@ export const CanonicalOrderSchema = Type.Object({
 export const CanonicalProductSchema = Type.Object({
   id: uuid(),
   sku: Type.String({ minLength: 1, maxLength: 100 }),
-  title: Type.String({ minLength: 1 }),
+  title: Type.String({ minLength: 1, maxLength: 500 }),
+  status: ProductStatusSchema,
+  description: Type.Union([Type.String({ maxLength: 4000 }), Type.Null()]),
+  imageUrl: Type.Union([Type.String({ maxLength: 1000 }), Type.Null()]),
+  variantGroup: Type.Union([Type.String({ maxLength: 120 }), Type.Null()]),
+  variantLabel: Type.Union([Type.String({ maxLength: 120 }), Type.Null()]),
   basePriceCents: cents(),
   currentStock: stock(),
   reservedStock: stock(),
   safetyStock: stock(),
+  revision: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+  archivedAt: Type.Union([Type.Date(), Type.Null()]),
+  provenance: CatalogProvenanceSchema,
   updatedAt: Type.Date(),
 }, strict);
 
@@ -83,5 +114,6 @@ export const CanonicalStockMovementSchema = Type.Object({
   delta: Type.Integer({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER }),
   reason: StockMovementReasonSchema,
   availableAfter: stock(),
+  note: Type.Optional(Type.Union([Type.String({ maxLength: 200 }), Type.Null()])),
   timestamp: Type.Date(),
 }, strict);

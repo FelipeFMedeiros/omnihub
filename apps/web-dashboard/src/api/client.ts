@@ -46,6 +46,7 @@ export class ApiClient {
   }
   get<T>(path: string, signal?: AbortSignal): Promise<T> { return this.request<T>(path, 'GET', undefined, undefined, signal); }
   post<T>(path: string, body?: unknown, challenge?: string): Promise<T> { return this.request<T>(path, 'POST', body, challenge); }
+  patch<T>(path: string, body?: unknown, challenge?: string): Promise<T> { return this.request<T>(path, 'PATCH', body, challenge); }
   private async request<T>(path: string, method: string, body?: unknown, challenge?: string, signal?: AbortSignal): Promise<T> {
     if (!path.startsWith('/api/') || path.startsWith('//')) throw new Error('Caminho da API inválido.');
     if (this.retryAt > Date.now()) throw new ApiError(429, 'RATE_LIMITED', 'Aguarde antes de tentar novamente.', this.retryAt);

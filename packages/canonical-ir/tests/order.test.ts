@@ -112,21 +112,32 @@ describe('CanonicalOrder', () => {
 
 test('valida contratos de produto e movimentação de estoque', () => {
   const id = Bun.randomUUIDv7();
+  const now = new Date();
   const product = {
-    id, sku: 'SKU-TEST', title: 'Produto teste', basePriceCents: 100,
-    currentStock: 5, reservedStock: 0, safetyStock: 2, updatedAt: new Date(),
+    id, sku: 'SKU-TEST', title: 'Produto teste', status: 'ACTIVE',
+    description: 'Descrição canônica', imageUrl: 'https://cdn.example.invalid/item.png',
+    variantGroup: 'Grupo teste', variantLabel: 'Único',
+    basePriceCents: 100, currentStock: 5, reservedStock: 0, safetyStock: 2,
+    revision: 1, archivedAt: null,
+    provenance: { source: 'HUB_MANUAL', sourceId: null, externalRef: null, recordedAt: now },
+    updatedAt: now,
   };
   const productValidator = TypeCompiler.Compile(CanonicalProductSchema);
   expect(productValidator.Check(product)).toBe(true);
+  expect(productValidator.Check({ ...product, status: 'DRAFT' })).toBe(true);
+  expect(productValidator.Check({ ...product, status: 'ARCHIVED', archivedAt: now })).toBe(true);
+  expect(productValidator.Check({ ...product, status: 'INVALID' })).toBe(false);
+  expect(productValidator.Check({ ...product, revision: 0 })).toBe(false);
   expect(productValidator.Check({ ...product, basePriceCents: 1.5 })).toBe(false);
   expect(productValidator.Check({ ...product, currentStock: -1 })).toBe(false);
 
   const movement = {
     id: Bun.randomUUIDv7(), productId: id, sku: product.sku,
-    delta: -1, reason: 'SALE', availableAfter: 4, timestamp: new Date(),
+    delta: -1, reason: 'SALE', availableAfter: 4, timestamp: now,
   };
   const movementValidator = TypeCompiler.Compile(CanonicalStockMovementSchema);
   expect(movementValidator.Check(movement)).toBe(true);
+  expect(movementValidator.Check({ ...movement, delta: 5, reason: 'INITIAL_BASELINE', availableAfter: 5, note: 'Cadastro inicial' })).toBe(true);
   expect(movementValidator.Check({ ...movement, reason: 'UNKNOWN' })).toBe(false);
   expect(movementValidator.Check({ ...movement, availableAfter: -1 })).toBe(false);
 });

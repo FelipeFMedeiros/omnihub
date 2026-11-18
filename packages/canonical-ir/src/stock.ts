@@ -1,4 +1,10 @@
-export type StockMovementReason = 'SALE' | 'CANCELLATION' | 'ERP_SYNC' | 'MANUAL_ADJUST' | 'FULFILLMENT';
+export type StockMovementReason =
+  | 'INITIAL_BASELINE'
+  | 'SALE'
+  | 'CANCELLATION'
+  | 'ERP_SYNC'
+  | 'MANUAL_ADJUST'
+  | 'FULFILLMENT';
 
 export interface CanonicalStockMovement {
   readonly id: string;
@@ -9,5 +15,6 @@ export interface CanonicalStockMovement {
   readonly reason: StockMovementReason;
   /** Saldo físico menos reservado, sem subtrair a margem de segurança. */
   readonly availableAfter: number;
+  readonly note?: string | null;
   readonly timestamp: Date;
 }

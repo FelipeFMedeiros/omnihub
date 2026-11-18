@@ -1,4 +1,11 @@
-import type { CanonicalProduct, CanonicalStockMovement } from '@omnihub/canonical-ir';
+import type {
+  CanonicalProduct,
+  CanonicalStockMovement,
+  CatalogProvenanceSource,
+  PrimaryReferenceKind,
+  ProductStatus,
+  StockAuthorityPolicy,
+} from '@omnihub/canonical-ir';
 
 export interface Account {
   user: { id: string; name: string; email: string };
@@ -7,7 +14,21 @@ export interface Account {
   csrfToken: string;
 }
 export interface Page<T> { data: T[]; limit: number; offset: number }
-export type Product = Omit<CanonicalProduct, 'updatedAt'> & { updatedAt: string; availableStock: number };
+export interface ProductProvenance {
+  source: CatalogProvenanceSource;
+  sourceId: string | null;
+  externalRef: string | null;
+  recordedAt: string;
+}
+export type Product = Omit<CanonicalProduct, 'updatedAt' | 'archivedAt' | 'provenance'> & {
+  archivedAt: string | null;
+  provenance: ProductProvenance;
+  updatedAt: string;
+  availableStock: number;
+  mappingsCount: number;
+  activeSyncMappingsCount: number;
+};
+export type { ProductStatus, CatalogProvenanceSource, PrimaryReferenceKind, StockAuthorityPolicy };
 export type Movement = Omit<CanonicalStockMovement, 'timestamp'> & { timestamp: string };
 export type Mode = 'LOCAL_FIXTURE' | 'OFFICIAL_TEST_USER';
 export interface Connection {
@@ -20,7 +41,47 @@ export interface Attempt { attemptId: string; status: string; expiresAt: string 
 export interface Mapping {
   id: string; workspaceId: string; connectionId: string; productId: string; marketplace: string;
   externalItemId: string; externalVariantId: string; externalSku: string | null; syncEnabled: string;
-  lastSyncedAt: string | null; lastSyncError: string | null; lastSyncQuantity: number | null; sku: string; implementation: string;
+  provenanceSource?: string; lastSyncedAt: string | null; lastSyncError: string | null; lastSyncQuantity: number | null;
+  createdAt?: string; updatedAt?: string; sku: string; productStatus?: ProductStatus; implementation: string;
+}
+export type AuthorityBlockReason =
+  | 'ACTIVE_RESERVATIONS'
+  | 'OPEN_ORDERS'
+  | 'PENDING_JOBS'
+  | 'PENDING_DISPATCHES'
+  | 'ACTIVE_RECONCILIATION';
+export interface PrimarySourceView {
+  kind: PrimaryReferenceKind;
+  id: string;
+  name: string;
+  state: 'ACTIVE' | 'DISABLED';
+  platform?: string;
+  transportMode?: string;
+  contract?: string;
+}
+export interface PreferenceAuditEvent {
+  id: string;
+  eventType: 'PRIMARY_SET' | 'PRIMARY_CLEARED' | 'PRIMARY_INVALIDATED' | 'STOCK_AUTHORITY_CHANGED';
+  previousPrimaryKind: PrimaryReferenceKind | null;
+  previousPrimaryId: string | null;
+  nextPrimaryKind: PrimaryReferenceKind | null;
+  nextPrimaryId: string | null;
+  previousStockAuthority: StockAuthorityPolicy | null;
+  nextStockAuthority: StockAuthorityPolicy | null;
+  reason: string | null;
+  createdAt: string;
+}
+export interface WorkspaceCatalogSettings {
+  primarySource: PrimarySourceView | null;
+  primarySelectionPending: boolean;
+  primaryPendingReason: string | null;
+  stockAuthority: StockAuthorityPolicy;
+  revision: number;
+  updatedAt: string;
+  authorityChangeBlocked: boolean;
+  authorityBlockReasons: AuthorityBlockReason[];
+  activeErpAvailable: boolean;
+  recentAudit: PreferenceAuditEvent[];
 }
 export interface JobDiagnosticCause {
   department?: string;

@@ -1,9 +1,10 @@
 import { requireConnection, requireDestination, requireWorkspace, type WorkspaceContext } from './context';
-import { canonicalOrders, erpAttempts, erpDispatches, pipelineJobs, products, spokeMappings, type Database } from '@omnihub/database';
-import { extractPersistedJobDiagnostics, inspectCanonicalSnapshot, inspectErpSnapshot, inspectRawSnapshot, inspectTransformations } from '@omnihub/marketplace-adapters';
+import { canonicalOrders, connections, erpAttempts, erpDispatches, pipelineJobs, products, spokeMappings, type Database } from '@omnihub/database';
+import { extractPersistedJobDiagnostics, inspectCanonicalSnapshot, inspectErpSnapshot, inspectRawSnapshot, inspectTransformations, validateSpokeMapping } from '@omnihub/marketplace-adapters';
 import { createHash } from 'node:crypto';
-import { and, asc, desc, eq, gte, inArray, lte } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import { HubError } from '../errors';
+import { inTransaction } from './transaction';
 
 export class OperationsService {
   constructor(private readonly db: Database, readonly context: WorkspaceContext) {}
@@ -39,8 +40,112 @@ export class OperationsService {
   }
   async mappings(limit: number, offset: number) {
     await requireWorkspace(this.db, this.context);
-    const rows = await this.db.select({ mapping: spokeMappings, sku: products.sku }).from(spokeMappings).innerJoin(products, eq(products.id, spokeMappings.productId)).where(eq(spokeMappings.workspaceId, this.context.workspaceId)).orderBy(asc(products.sku), asc(spokeMappings.id)).limit(limit).offset(offset);
-    return { data: rows.map(({ mapping, sku }) => ({ ...mapping, sku, lastSyncedAt: mapping.lastSyncedAt?.toISOString() ?? null, implementation: mapping.marketplace === 'MERCADO_LIVRE' ? 'IMPLEMENTED' : 'NOT_IMPLEMENTED' })), limit, offset };
+    const rows = await this.db.select({ mapping: spokeMappings, sku: products.sku, productStatus: products.status }).from(spokeMappings).innerJoin(products, eq(products.id, spokeMappings.productId)).where(eq(spokeMappings.workspaceId, this.context.workspaceId)).orderBy(asc(products.sku), asc(spokeMappings.id)).limit(limit).offset(offset);
+    return {
+      data: rows.map(({ mapping, sku, productStatus }) => ({
+        ...mapping,
+        sku,
+        productStatus,
+        lastSyncedAt: mapping.lastSyncedAt?.toISOString() ?? null,
+        createdAt: mapping.createdAt.toISOString(),
+        updatedAt: mapping.updatedAt.toISOString(),
+        implementation: mapping.marketplace === 'MERCADO_LIVRE' ? 'IMPLEMENTED' : 'NOT_IMPLEMENTED',
+      })),
+      limit,
+      offset,
+    };
+  }
+  async createMapping(input: {
+    readonly connectionId: string;
+    readonly productId: string;
+    readonly marketplace: 'MERCADO_LIVRE';
+    readonly externalItemId: string;
+    readonly externalVariantId?: string;
+    readonly syncEnabled: 'Y' | 'N';
+  }) {
+    return inTransaction(this.db, async tx => {
+      // Ordem global de locks: workspaces -> connections (FOR SHARE) -> products (FOR SHARE) -> spoke_mappings.
+      const connection = await requireConnection(tx, { ...this.context, connectionId: input.connectionId }, input.marketplace);
+      if (!connection) throw new HubError(404, 'CONNECTION_NOT_FOUND', 'Conexão indisponível neste negócio.');
+      if (connection.transportMode === 'OFFICIAL_TEST_USER' && (input.externalItemId === 'MLB1234567890' || /^sandbox-/i.test(input.externalItemId))) {
+        throw new HubError(422, 'SYNTHETIC_ITEM_FORBIDDEN', 'Identificador sintético de demonstração não pode ser vinculado a conexão oficial.');
+      }
+      const [product] = await tx.select().from(products)
+        .where(and(eq(products.workspaceId, this.context.workspaceId), eq(products.id, input.productId)))
+        .for('share');
+      if (!product) throw new HubError(404, 'CANONICAL_PRODUCT_NOT_FOUND', 'Produto não encontrado.');
+      if (product.status === 'ARCHIVED') {
+        throw new HubError(409, 'PRODUCT_ARCHIVED', 'Produto arquivado não pode receber novos vínculos.');
+      }
+      if (product.status === 'DRAFT' && input.syncEnabled === 'Y') {
+        throw new HubError(409, 'DRAFT_PRODUCT_SYNC_FORBIDDEN', 'Produtos em rascunho podem ser vinculados apenas com sincronização desabilitada. Ative o produto antes de habilitar a sincronização.');
+      }
+      validateSpokeMapping(input.marketplace, {
+        ...input,
+        externalVariantId: input.externalVariantId ?? '',
+        sku: product.sku,
+      }, connection.transportMode);
+      const [mapping] = await tx.insert(spokeMappings).values({
+        ...input,
+        workspaceId: this.context.workspaceId,
+        externalVariantId: input.externalVariantId ?? '',
+        provenanceSource: 'HUB_MANUAL',
+      }).onConflictDoNothing().returning();
+      if (!mapping) throw new HubError(409, 'SPOKE_MAPPING_CONFLICT', 'Anúncio/variação já mapeado.');
+      return { id: mapping.id };
+    });
+  }
+  async setMappingSync(mappingId: string, syncEnabled: 'Y' | 'N') {
+    return inTransaction(this.db, async tx => {
+      // Ordem global de locks: workspaces -> connections (FOR SHARE) -> products (FOR SHARE) -> spoke_mappings (FOR UPDATE).
+      await requireWorkspace(tx, this.context);
+      const [locator] = await tx.select({
+        id: spokeMappings.id,
+        connectionId: spokeMappings.connectionId,
+        productId: spokeMappings.productId,
+      }).from(spokeMappings)
+        .where(and(eq(spokeMappings.workspaceId, this.context.workspaceId), eq(spokeMappings.id, mappingId)));
+      if (!locator) throw new HubError(404, 'SPOKE_MAPPING_NOT_FOUND', 'Vínculo não encontrado.');
+
+      const [connection] = await tx.select().from(connections)
+        .where(and(eq(connections.workspaceId, this.context.workspaceId), eq(connections.id, locator.connectionId)))
+        .for('share');
+      if (!connection) throw new HubError(404, 'CONNECTION_NOT_FOUND', 'Conexão não encontrada.');
+
+      const [product] = await tx.select().from(products)
+        .where(and(eq(products.workspaceId, this.context.workspaceId), eq(products.id, locator.productId)))
+        .for('share');
+      if (!product) throw new HubError(404, 'CANONICAL_PRODUCT_NOT_FOUND', 'Produto não encontrado.');
+
+      const [mapping] = await tx.select().from(spokeMappings)
+        .where(and(eq(spokeMappings.workspaceId, this.context.workspaceId), eq(spokeMappings.id, mappingId)))
+        .for('update');
+      if (!mapping) throw new HubError(404, 'SPOKE_MAPPING_NOT_FOUND', 'Vínculo não encontrado.');
+
+      if (syncEnabled === 'Y') {
+        if (mapping.marketplace !== 'MERCADO_LIVRE') {
+          throw new HubError(501, 'NOT_IMPLEMENTED', 'Este canal ainda não suporta sincronização de saldo.');
+        }
+        if (product.status !== 'ACTIVE') {
+          throw new HubError(409, 'PRODUCT_NOT_ACTIVE_FOR_SYNC', 'Somente produtos ativos podem habilitar sincronização de saldo.');
+        }
+        if (connection.state !== 'ACTIVE' || connection.credentialState !== 'CONNECTED') {
+          throw new HubError(409, 'CONNECTION_NOT_ACTIVE_FOR_SYNC', 'Ative e autorize a conexão antes de habilitar a sincronização.');
+        }
+        validateSpokeMapping(mapping.marketplace, {
+          externalItemId: mapping.externalItemId,
+          externalVariantId: mapping.externalVariantId,
+          sku: product.sku,
+        }, connection.transportMode);
+      }
+
+      const [updated] = await tx.update(spokeMappings).set({
+        syncEnabled,
+        updatedAt: sql`now()`,
+      }).where(and(eq(spokeMappings.workspaceId, this.context.workspaceId), eq(spokeMappings.id, mappingId))).returning();
+      if (!updated) throw new HubError(404, 'SPOKE_MAPPING_NOT_FOUND', 'Vínculo não encontrado.');
+      return { id: updated.id, syncEnabled: updated.syncEnabled, updatedAt: updated.updatedAt.toISOString() };
+    });
   }
   async retry(id: string) {
     return this.db.transaction(async tx => {

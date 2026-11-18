@@ -1,5 +1,6 @@
 import type {
-  CanonicalOrder, CanonicalOrderStatus, MarketplaceSource, StockMovementReason,
+  CanonicalOrder, CanonicalOrderStatus, CatalogProvenanceSource, MarketplaceSource,
+  PrimaryReferenceKind, ProductStatus, StockAuthorityPolicy, StockMovementReason,
 } from '@omnihub/canonical-ir';
 import { sql } from 'drizzle-orm';
 import {
@@ -123,17 +124,36 @@ export const products = pgTable('products', {
   workspaceId: workspaceId(),
   sku: varchar('sku', { length: 100 }).notNull(),
   title: text('title').notNull(),
+  status: varchar('status', { length: 20 }).$type<ProductStatus>().notNull().default('ACTIVE'),
+  description: text('description'),
+  imageUrl: varchar('image_url', { length: 1000 }),
+  variantGroup: varchar('variant_group', { length: 120 }),
+  variantLabel: varchar('variant_label', { length: 120 }),
   basePriceCents: integer('base_price_cents').notNull(),
   currentStock: integer('current_stock').notNull().default(0),
   reservedStock: integer('reserved_stock').notNull().default(0),
   safetyStock: integer('safety_stock').notNull().default(2),
+  revision: integer('revision').notNull().default(1),
+  archivedAt: utc('archived_at'),
+  provenanceSource: varchar('provenance_source', { length: 30 }).$type<CatalogProvenanceSource>().notNull().default('HUB_MANUAL'),
+  provenanceConnectionId: uuid('provenance_connection_id'),
+  provenanceErpDestinationId: uuid('provenance_erp_destination_id'),
+  provenanceExternalRef: varchar('provenance_external_ref', { length: 150 }),
+  provenanceRecordedAt: utc('provenance_recorded_at').defaultNow().notNull(),
   createdAt: utc('created_at').defaultNow().notNull(),
   updatedAt: utc('updated_at').defaultNow().notNull(),
 }, (table) => [
   uniqueIndex('products_scope_id').on(table.workspaceId, table.id),
   uniqueIndex('products_workspace_sku').on(table.workspaceId, table.sku),
+  index('products_workspace_status_idx').on(table.workspaceId, table.status, table.sku),
+  foreignKey({ columns: [table.workspaceId, table.provenanceConnectionId], foreignColumns: [connections.workspaceId, connections.id], name: 'products_provenance_connection_scope' }),
+  foreignKey({ columns: [table.workspaceId, table.provenanceErpDestinationId], foreignColumns: [erpDestinations.workspaceId, erpDestinations.id], name: 'products_provenance_erp_scope' }),
   check('products_price_nonnegative', sql`${table.basePriceCents} >= 0`),
   check('products_stock_nonnegative', sql`${table.currentStock} >= 0 AND ${table.reservedStock} >= 0 AND ${table.safetyStock} >= 0`),
+  check('products_status_valid', sql`${table.status} IN ('DRAFT', 'ACTIVE', 'ARCHIVED')`),
+  check('products_revision_positive', sql`${table.revision} >= 1`),
+  check('products_archived_at_pair', sql`(${table.status} = 'ARCHIVED' AND ${table.archivedAt} IS NOT NULL) OR (${table.status} <> 'ARCHIVED' AND ${table.archivedAt} IS NULL)`),
+  check('products_provenance_valid', sql`(${table.provenanceSource} = 'HUB_MANUAL' AND ${table.provenanceConnectionId} IS NULL AND ${table.provenanceErpDestinationId} IS NULL) OR (${table.provenanceSource} = 'CONNECTION' AND ${table.provenanceConnectionId} IS NOT NULL AND ${table.provenanceErpDestinationId} IS NULL) OR (${table.provenanceSource} = 'ERP' AND ${table.provenanceErpDestinationId} IS NOT NULL AND ${table.provenanceConnectionId} IS NULL)`),
 ]);
 
 export const spokeMappings = pgTable('spoke_mappings', {
@@ -145,9 +165,12 @@ export const spokeMappings = pgTable('spoke_mappings', {
   externalVariantId: varchar('external_variant_id', { length: 100 }).notNull().default(''),
   externalSku: varchar('external_sku', { length: 150 }),
   syncEnabled: varchar('sync_enabled', { length: 1 }).$type<'Y' | 'N'>().default('Y').notNull(),
+  provenanceSource: varchar('provenance_source', { length: 30 }).$type<CatalogProvenanceSource>().notNull().default('HUB_MANUAL'),
   lastSyncedAt: utc('last_synced_at'),
   lastSyncError: varchar('last_sync_error', { length: 100 }),
   lastSyncQuantity: integer('last_sync_quantity'),
+  createdAt: utc('created_at').defaultNow().notNull(),
+  updatedAt: utc('updated_at').defaultNow().notNull(),
 }, (table) => [
   uniqueIndex('marketplace_item_idx').on(table.workspaceId, table.connectionId, table.externalItemId, table.externalVariantId),
   foreignKey({ columns: [table.workspaceId, table.productId], foreignColumns: [products.workspaceId, products.id], name: 'mapping_product_scope' }).onDelete('cascade'),
@@ -155,6 +178,7 @@ export const spokeMappings = pgTable('spoke_mappings', {
   index('spoke_mappings_product_idx').on(table.productId),
   check('spoke_mappings_marketplace_valid', sql`${table.marketplace} IN ('MERCADO_LIVRE', 'SHOPEE', 'AMAZON')`),
   check('spoke_mappings_sync_enabled_valid', sql`${table.syncEnabled} IN ('Y', 'N')`),
+  check('spoke_mappings_provenance_valid', sql`${table.provenanceSource} IN ('HUB_MANUAL', 'CONNECTION', 'ERP')`),
 ]);
 
 export const canonicalOrders = pgTable('canonical_orders', {
@@ -187,9 +211,11 @@ export const inventoryLedger = pgTable('inventory_ledger', {
   workspaceId: workspaceId(), erpDestinationId: uuid('erp_destination_id'),
   productId: uuid('product_id').notNull(),
   orderId: uuid('order_id'),
+  actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
   delta: integer('delta').notNull(),
   reason: varchar('reason', { length: 50 }).$type<StockMovementReason>().notNull(),
   availableAfter: integer('available_after').notNull(),
+  note: varchar('note', { length: 200 }),
   timestamp: utc('timestamp').defaultNow().notNull(),
 }, (table) => [
   foreignKey({ columns: [table.workspaceId, table.productId], foreignColumns: [products.workspaceId, products.id], name: 'ledger_product_scope' }),
@@ -198,7 +224,7 @@ export const inventoryLedger = pgTable('inventory_ledger', {
   index('inventory_ledger_product_timestamp_idx').on(table.productId, table.timestamp),
   index('inventory_ledger_order_idx').on(table.orderId),
   check('inventory_ledger_available_nonnegative', sql`${table.availableAfter} >= 0`),
-  check('inventory_ledger_reason_valid', sql`${table.reason} IN ('SALE', 'CANCELLATION', 'ERP_SYNC', 'MANUAL_ADJUST', 'FULFILLMENT')`),
+  check('inventory_ledger_reason_valid', sql`${table.reason} IN ('INITIAL_BASELINE', 'SALE', 'CANCELLATION', 'ERP_SYNC', 'MANUAL_ADJUST', 'FULFILLMENT')`),
 ]);
 
 /** Fila durável e snapshot por notificação. JSON integral é privado; consultas usam projeções. */
@@ -262,3 +288,45 @@ export const legacyClaims = pgTable('legacy_claims', {
   verificationReference: varchar('verification_reference', { length: 200 }).notNull(),
   claimedAt: utc('claimed_at').defaultNow().notNull(),
 }, table => [check('legacy_claim_verification_nonempty', sql`length(btrim(${table.verificationReference})) >= 8`)]);
+
+/** Preferência de referência principal e política de autoridade de estoque físico por negócio. */
+export const workspaceCatalogSettings = pgTable('workspace_catalog_settings', {
+  workspaceId: uuid('workspace_id').primaryKey().references(() => workspaces.id, { onDelete: 'cascade' }),
+  primarySourceKind: varchar('primary_source_kind', { length: 20 }).$type<PrimaryReferenceKind>(),
+  primaryConnectionId: uuid('primary_connection_id'),
+  primaryErpDestinationId: uuid('primary_erp_destination_id'),
+  primarySelectionPending: varchar('primary_selection_pending', { length: 1 }).$type<'Y' | 'N'>().notNull().default('N'),
+  primaryPendingReason: varchar('primary_pending_reason', { length: 60 }),
+  stockAuthority: varchar('stock_authority', { length: 20 }).$type<StockAuthorityPolicy>().notNull().default('HUB'),
+  revision: integer('revision').notNull().default(1),
+  updatedAt: utc('updated_at').defaultNow().notNull(),
+  updatedByUserId: uuid('updated_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+}, table => [
+  foreignKey({ columns: [table.workspaceId, table.primaryConnectionId], foreignColumns: [connections.workspaceId, connections.id], name: 'workspace_settings_primary_connection_scope' }),
+  foreignKey({ columns: [table.workspaceId, table.primaryErpDestinationId], foreignColumns: [erpDestinations.workspaceId, erpDestinations.id], name: 'workspace_settings_primary_erp_scope' }),
+  check('workspace_settings_primary_pair', sql`(${table.primarySourceKind} IS NULL AND ${table.primaryConnectionId} IS NULL AND ${table.primaryErpDestinationId} IS NULL) OR (${table.primarySourceKind} = 'CONNECTION' AND ${table.primaryConnectionId} IS NOT NULL AND ${table.primaryErpDestinationId} IS NULL) OR (${table.primarySourceKind} = 'ERP' AND ${table.primaryErpDestinationId} IS NOT NULL AND ${table.primaryConnectionId} IS NULL)`),
+  check('workspace_settings_pending_valid', sql`${table.primarySelectionPending} IN ('Y', 'N')`),
+  check('workspace_settings_stock_authority_valid', sql`${table.stockAuthority} IN ('HUB', 'ERP')`),
+  check('workspace_settings_revision_positive', sql`${table.revision} >= 1`),
+]);
+
+export type WorkspacePreferenceEventType = 'PRIMARY_SET' | 'PRIMARY_CLEARED' | 'PRIMARY_INVALIDATED' | 'STOCK_AUTHORITY_CHANGED';
+
+/** Trilha auditável imutável das alterações de referência principal e autoridade de estoque. */
+export const workspacePreferenceEvents = pgTable('workspace_preference_events', {
+  id: primaryId(),
+  workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  eventType: varchar('event_type', { length: 40 }).$type<WorkspacePreferenceEventType>().notNull(),
+  actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+  previousPrimaryKind: varchar('previous_primary_kind', { length: 20 }).$type<PrimaryReferenceKind>(),
+  previousPrimaryId: uuid('previous_primary_id'),
+  nextPrimaryKind: varchar('next_primary_kind', { length: 20 }).$type<PrimaryReferenceKind>(),
+  nextPrimaryId: uuid('next_primary_id'),
+  previousStockAuthority: varchar('previous_stock_authority', { length: 20 }).$type<StockAuthorityPolicy>(),
+  nextStockAuthority: varchar('next_stock_authority', { length: 20 }).$type<StockAuthorityPolicy>(),
+  reason: varchar('reason', { length: 200 }),
+  createdAt: utc('created_at').defaultNow().notNull(),
+}, table => [
+  index('workspace_pref_events_workspace_time_idx').on(table.workspaceId, table.createdAt),
+  check('workspace_pref_events_type_valid', sql`${table.eventType} IN ('PRIMARY_SET', 'PRIMARY_CLEARED', 'PRIMARY_INVALIDATED', 'STOCK_AUTHORITY_CHANGED')`),
+]);

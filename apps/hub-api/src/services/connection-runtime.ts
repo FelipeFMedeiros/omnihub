@@ -8,6 +8,7 @@ import { ErpDispatchService } from './erp-dispatch.service';
 import { ConnectionsService } from './connections.service';
 import type { WorkspaceContext } from './context';
 import { approvedErpOrigin } from '../config/erp-target';
+import { invalidatePrimaryIfMatches } from './workspace-catalog.service';
 
 export class ConnectionRuntime {
   private timer?: ReturnType<typeof setInterval>;
@@ -54,7 +55,7 @@ export class ConnectionRuntime {
     const rows = await this.db.select().from(erpDestinations).where(eq(erpDestinations.workspaceId, context.workspaceId));
     return { data: rows.filter(row => allowed.some(t => t.erpDestinationId === row.id && t.configKey === row.configKey)).map(row => ({ id: row.id, name: row.configKey, state: row.state, contract: 'MOCK_ERP_V1' })) };
   }
-  async selectErp(context: WorkspaceContext, id: string) {
+  async selectErp(context: WorkspaceContext, id: string, actorUserId: string | null = null) {
     const target = this.targets.find(t => t.workspaceId === context.workspaceId && t.erpDestinationId === id);
     if (!target) throw new HubError(404, 'ERP_DESTINATION_NOT_FOUND', 'Destino ERP não permitido.');
     await this.db.transaction(async tx => {
@@ -71,8 +72,12 @@ export class ConnectionRuntime {
       const [pendingJob] = await tx.select({ id: pipelineJobs.id }).from(pipelineJobs).where(and(eq(pipelineJobs.workspaceId, context.workspaceId), inArray(pipelineJobs.state, ['QUEUED', 'PROCESSING', 'FAILED']))).limit(1);
       const [pendingDispatch] = await tx.select({ id: erpDispatches.orderId }).from(erpDispatches).innerJoin(canonicalOrders, eq(canonicalOrders.id, erpDispatches.orderId)).where(and(eq(erpDispatches.workspaceId, context.workspaceId), or(isNull(erpDispatches.protocol), eq(erpDispatches.state, 'PROCESSING'), eq(canonicalOrders.status, 'PAID')))).limit(1);
       if (activeReservation || pendingJob || pendingDispatch) throw new HubError(409, 'ERP_WORK_IN_PROGRESS', 'Concilie os trabalhos pendentes antes de trocar o ERP.');
+      const disabledIds = allDestinations.filter(d => d.destination.state === 'ACTIVE' && d.destination.id !== id).map(d => d.destination.id);
       await tx.update(erpDestinations).set({ state: 'DISABLED' }).where(and(eq(erpDestinations.workspaceId, context.workspaceId), eq(erpDestinations.state, 'ACTIVE')));
       await tx.update(erpDestinations).set({ state: 'ACTIVE' }).where(eq(erpDestinations.id, id));
+      if (disabledIds.length > 0) {
+        await invalidatePrimaryIfMatches(tx, context.workspaceId, 'ERP', disabledIds, 'PRIMARY_ERP_DISABLED', actorUserId);
+      }
     });
     await this.reconcile(); return this.erpList(context);
   }

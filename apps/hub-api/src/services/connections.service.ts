@@ -8,6 +8,7 @@ import { ConnectionCredentialStore } from './connection-credentials';
 import { sqlState } from './transaction';
 import type { WorkspaceContext } from './context';
 import { isLoopback } from '../config/security';
+import { invalidatePrimaryIfMatches } from './workspace-catalog.service';
 
 const invalid = () => new HubError(400, 'OAUTH_STATE_INVALID', 'Tentativa OAuth inválida, consumida ou expirada.');
 const conflict = () => new HubError(409, 'CONNECTION_AUTHORIZATION_CONFLICT', 'Autorização incompatível ou conta já vinculada.');
@@ -48,12 +49,14 @@ export class ConnectionsService {
     const { attempt, url } = createMeliAuthorization({ clientId: store.settings.clientId, redirectUri: store.settings.redirectUri, pkce: true });
     const attemptId = Bun.randomUUIDv7();
     await this.db.transaction(async tx => {
+      await tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, context.workspaceId)).for('share');
       const [current] = await tx.select().from(connections).where(and(eq(connections.id, id), eq(connections.workspaceId, context.workspaceId))).for('update');
       if (!current) throw conflict();
       const generation = current.generation + 1;
       await tx.update(connections).set({ generation, state: 'DISABLED', credentialState: 'NOT_CONNECTED', checkedAt: null, checkStatus: null, checkLatencyMs: null }).where(eq(connections.id, id));
       await tx.delete(credentials).where(eq(credentials.connectionId, id));
       await tx.update(attempts).set({ status: 'FAILED', envelope: null }).where(and(eq(attempts.connectionId, id), sql`${attempts.status} <> 'CONFIRMED'`));
+      await invalidatePrimaryIfMatches(tx, context.workspaceId, 'CONNECTION', [id], 'PRIMARY_CONNECTION_DISABLED', session.account.user.id);
       await tx.insert(attempts).values({ id: attemptId, ...context, connectionId: id, userId: session.account.user.id, sessionId: session.id, generation,
         stateHash: createHash('sha256').update(attempt.state).digest('hex'), expiresAt: new Date(attempt.expiresAt),
         envelope: store.cipher.seal(attempt, store.scope(context.workspaceId, id, `authorization:${attemptId}`)) });
@@ -141,12 +144,16 @@ export class ConnectionsService {
     } catch (error) { if (sqlState(error) === '23505') throw conflict(); throw error; }
     return safeConnection(await this.get(context, id));
   }
-  async disable(context: WorkspaceContext, id: string) {
+  async disable(context: WorkspaceContext, id: string, actorUserId: string | null = null) {
     await this.get(context, id);
     await this.db.transaction(async tx => {
+      await tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, context.workspaceId)).for('share');
+      const [locked] = await tx.select({ id: connections.id }).from(connections).where(and(eq(connections.workspaceId, context.workspaceId), eq(connections.id, id))).for('update');
+      if (!locked) throw new HubError(404, 'CONNECTION_NOT_FOUND', 'Conexão não encontrada.');
       await tx.update(connections).set({ state: 'DISABLED', generation: sql`${connections.generation}+1`, checkedAt: null, checkStatus: null, checkLatencyMs: null }).where(and(eq(connections.workspaceId, context.workspaceId), eq(connections.id, id)));
       await tx.delete(credentials).where(and(eq(credentials.workspaceId, context.workspaceId), eq(credentials.connectionId, id)));
       await tx.update(attempts).set({ status: 'FAILED', envelope: null }).where(and(eq(attempts.workspaceId, context.workspaceId), eq(attempts.connectionId, id), sql`${attempts.status} <> 'CONFIRMED'`));
+      await invalidatePrimaryIfMatches(tx, context.workspaceId, 'CONNECTION', [id], 'PRIMARY_CONNECTION_DISABLED', actorUserId);
     });
     return safeConnection(await this.get(context, id));
   }

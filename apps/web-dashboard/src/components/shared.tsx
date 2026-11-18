@@ -7,18 +7,29 @@ import { TurnstileWidget } from './TurnstileWidget';
 
 export const dateTime = (value: string | number | null | undefined) => value == null ? 'Sem registro' : new Date(value).toLocaleString('pt-BR');
 export const number = (value: number) => value.toLocaleString('pt-BR', { maximumFractionDigits: 2 });
+export const currency = (cents: number) => (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 export const modeLabel = (mode: string) => mode === 'LOCAL_FIXTURE' ? 'Simulação local' : 'API oficial · usuário de teste';
 const labels: Record<string, string> = {
   QUEUED: 'Na fila', PROCESSING: 'Processando', SUCCEEDED: 'Concluído', COMPLETED: 'Concluído', FAILED: 'Falhou', CREATED: 'Pedido criado', DUPLICATE: 'Duplicado',
   CONNECTED: 'Vinculada', NOT_CONNECTED: 'Não conectada', REAUTH_REQUIRED: 'Reconectar', DISABLED: 'Desabilitada', ACTIVE: 'Ativa', ERROR: 'Erro',
+  DRAFT: 'Rascunho', ARCHIVED: 'Arquivado',
   AVAILABLE: 'Disponível na medição', UNAVAILABLE: 'Indisponível na medição', NOT_MEASURED: 'Sem medição', NOT_CONFIGURED: 'Sem medição configurada', NOT_IMPLEMENTED: 'Ainda indisponível',
   CONFIRMED: 'Confirmado', EXHAUSTED: 'Tentativas esgotadas', NOT_STARTED: 'Não iniciado', PENDING: 'Pendente', STARTED: 'Aguardando autorização', EXCHANGING: 'Validando retorno', EXPIRED: 'Expirada',
-  CONSUMED: 'Consumida no faturamento', RELEASED: 'Liberada', NONE: 'Sem reserva', SALE: 'Reserva de venda', FULFILLMENT: 'Faturamento', CANCELLATION: 'Cancelamento', ERP_SYNC: 'Reposição ERP', MANUAL_ADJUST: 'Ajuste manual',
+  CONSUMED: 'Consumida no faturamento', RELEASED: 'Liberada', NONE: 'Sem reserva', INITIAL_BASELINE: 'Linha de base inicial', SALE: 'Reserva de venda', FULFILLMENT: 'Faturamento', CANCELLATION: 'Cancelamento', ERP_SYNC: 'Reposição ERP', MANUAL_ADJUST: 'Ajuste manual',
   REJECTED: 'Rejeitado pelo negócio', CANCELLED: 'Cancelado', TEMPORARY_FAILURE: 'Falha transitória', PERMANENT_FAILURE: 'Falha permanente',
+  HUB_MANUAL: 'Cadastro manual no Hub', CONNECTION: 'Loja conectada', ERP: 'ERP dedicado', HUB: 'Hub (gestão no painel)',
+  PRIMARY_SET: 'Referência principal definida', PRIMARY_CLEARED: 'Referência principal removida', PRIMARY_INVALIDATED: 'Referência principal desativada', STOCK_AUTHORITY_CHANGED: 'Origem do estoque físico alterada',
+  PRIMARY_CONNECTION_DISABLED: 'A loja definida como principal foi desabilitada.',
+  PRIMARY_ERP_DISABLED: 'O destino ERP definido como principal foi desabilitado.',
+  ACTIVE_RESERVATIONS: 'há reservas ativas em estoque',
+  OPEN_ORDERS: 'há pedidos pendentes ou pagos em aberto',
+  PENDING_JOBS: 'há processamentos pendentes ou com falha',
+  PENDING_DISPATCHES: 'há despachos ao ERP não confirmados',
+  ACTIVE_RECONCILIATION: 'há reconciliação de ERP em andamento',
 };
 export const label = (value: string | null | undefined) => value ? labels[value] ?? value : 'Sem registro';
-export function Badge({ value, children }: { value: string | null | undefined; children?: ReactNode }) {
-  const tone: Tone = ['CONFIRMED', 'CONNECTED', 'AVAILABLE', 'SUCCEEDED', 'COMPLETED', 'CONSUMED'].includes(value ?? '') ? 'success' : ['FAILED', 'ERROR', 'UNAVAILABLE', 'EXHAUSTED'].includes(value ?? '') ? 'danger' : ['ACTIVE', 'QUEUED', 'PROCESSING', 'REAUTH_REQUIRED', 'PENDING', 'EXPIRED'].includes(value ?? '') ? 'warning' : 'neutral';
+export function Badge({ value, children, tone: forcedTone }: { value: string | null | undefined; children?: ReactNode; tone?: Tone }) {
+  const tone: Tone = forcedTone ?? (['CONFIRMED', 'CONNECTED', 'AVAILABLE', 'SUCCEEDED', 'COMPLETED', 'CONSUMED'].includes(value ?? '') ? 'success' : ['FAILED', 'ERROR', 'UNAVAILABLE', 'EXHAUSTED'].includes(value ?? '') ? 'danger' : ['ACTIVE', 'DRAFT', 'QUEUED', 'PROCESSING', 'REAUTH_REQUIRED', 'PENDING', 'EXPIRED'].includes(value ?? '') ? 'warning' : 'neutral');
   return <StatusBadge tone={tone}>{children ?? label(value)}</StatusBadge>;
 }
 export function PageTitle({ eyebrow, title, description, children }: { eyebrow: string; title: string; description: string; children?: ReactNode }) {

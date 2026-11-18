@@ -36,12 +36,12 @@ export function connectionRoutes(db: Database, runtime: PipelineRuntime, scope: 
     .post('/api/v1/connections/:id/reconnect', ({ request, params }) => service.start(session(request), params.id), { params, response: { 200: t.Object({ attemptId: uuid, authorizationUrl: t.String(), expiresAt: t.String() }) }, detail: mutation })
     .get('/api/v1/connections/:id/oauth', ({ request, params }) => service.poll(session(request), params.id), { params, response: { 200: t.Object({ attempt: t.Nullable(t.Object({ attemptId: uuid, status: t.String(), expiresAt: t.String() })) }) }, detail: read })
     .post('/api/v1/connections/:id/oauth/confirm', async ({ request, params, body }) => { const result = await service.confirm(session(request), params.id, body.attemptId); await runtime.connectionRuntime?.reconcile(); return result; }, { params, body: confirmBody, response: { 200: item }, detail: mutation })
-    .post('/api/v1/connections/:id/disable', ({ request, params }) => service.disable(scope(request), params.id), { params, response: { 200: item }, detail: mutation })
+    .post('/api/v1/connections/:id/disable', ({ request, params }) => service.disable(scope(request), params.id, session(request).account.user.id), { params, response: { 200: item }, detail: mutation })
     .post('/api/v1/connections/:id/check', ({ request, params }) => service.check(scope(request), params.id, () => {
       const gateway = runtime.pipelines?.find(p => p.context.workspaceId === scope(request).workspaceId && p.context.connectionId === params.id)?.gateway;
       if (!gateway) throw new HubError(503, 'CONNECTION_RUNTIME_UNAVAILABLE', 'Transporte local indisponível.'); return gateway.checkConnection();
     }), { params, response: { 200: item }, detail: mutation })
     .post('/api/v1/connections/:id/simulate', ({ request, params, body }) => manager().simulate(scope(request), params.id, body.scenario), { params, body: simulationBody, response: { 200: t.Object({ accepted: t.Boolean(), processingId: uuid, origin: t.String(), scenario: t.String() }) }, detail: { ...mutation, description: 'Fixture sintética versionada; parser e pipeline reais. Nenhum payload livre nem chamada oficial.' } })
     .get('/api/v1/erp-destinations', ({ request }) => manager().erpList(scope(request)), { response: { 200: erpList }, detail: read })
-    .post('/api/v1/erp-destinations/select', ({ request, body }) => manager().selectErp(scope(request), body.destinationId), { body: selectBody, response: { 200: erpList }, detail: mutation });
+    .post('/api/v1/erp-destinations/select', ({ request, body }) => manager().selectErp(scope(request), body.destinationId, session(request).account.user.id), { body: selectBody, response: { 200: erpList }, detail: mutation });
 }

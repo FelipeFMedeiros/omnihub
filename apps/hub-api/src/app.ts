@@ -17,6 +17,7 @@ import { clientIp, EdgeRateLimiter } from './plugins/rate-limit';
 import { createTurnstileVerifier, type SiteverifyFetch } from './plugins/turnstile';
 import { authRoutes } from './routes/auth.routes';
 import { connectionRoutes } from './routes/connections.routes';
+import { workspaceRoutes } from './routes/workspace.routes';
 import type { AuthenticatedSession } from './plugins/auth';
 import type { StaticSite } from './static-site';
 
@@ -57,7 +58,7 @@ export function createApp({ db, corsOrigins = ['http://localhost:5173'], runtime
       console.error(JSON.stringify({ event: 'request_failed', code: 'INTERNAL_SERVER_ERROR' }));
       return status(500, { error: { code: 'INTERNAL_SERVER_ERROR', message: 'Falha interna ao processar a requisição.' } });
     })
-    .use(cors({ origin: [...corsOrigins], credentials: true, methods: ['GET', 'POST', 'OPTIONS'], allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'X-Turnstile-Token'], exposeHeaders: ['Retry-After'] }))
+    .use(cors({ origin: [...corsOrigins], credentials: true, methods: ['GET', 'POST', 'PATCH', 'OPTIONS'], allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'X-Turnstile-Token'], exposeHeaders: ['Retry-After'] }))
     .onRequest(async ({ request, set, server }) => {
       // Elysia aceita a barra final: a política deve usar a mesma rota canônica.
       const path = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
@@ -78,7 +79,7 @@ export function createApp({ db, corsOrigins = ['http://localhost:5173'], runtime
       if (/^\/api\/v1(?:\/|$)/.test(path)) {
         let scope: WorkspaceContext;
         if (request.headers.has('authorization')) {
-          if (/^\/api\/v1\/(connections|erp-destinations)(?:\/|$)/.test(path)) throw new HubError(401, 'SESSION_REQUIRED', 'Use uma sessão autenticada.');
+          if (/^\/api\/v1\/(connections|erp-destinations|workspace)(?:\/|$)/.test(path)) throw new HubError(401, 'SESSION_REQUIRED', 'Use uma sessão autenticada.');
           requireOperator(request, runtime?.adminToken ?? '');
           const workspaceId = request.headers.get('x-workspace-id') ?? '';
           if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(workspaceId)) throw new HubError(422, 'OPERATOR_WORKSPACE_REQUIRED', 'Informe alvo explícito de manutenção.');
@@ -120,9 +121,10 @@ export function createApp({ db, corsOrigins = ['http://localhost:5173'], runtime
         503: t.Object({ error: t.Object({ code: t.Literal('DATABASE_UNAVAILABLE'), message: t.String() }) }),
       }, detail: { tags: ['Health'], summary: 'Verificar conectividade com PostgreSQL' },
     })
-    .use(inventoryRoutes(request => new InventoryService(db, context(request))))
+    .use(inventoryRoutes(request => new InventoryService(db, context(request)), request => sessions.get(request)?.account.user.id ?? null))
     .use(auth && verifier ? authRoutes(auth, verifier) : new Elysia())
     .use(connectionRoutes(db, runtime ?? { adminToken: '', webhookSecret: '', erpUrl: '', mockAdminToken: '' }, context, session))
+    .use(workspaceRoutes(db, context, session))
     .use(pipelineRoutes(db, runtime ?? { adminToken: '', webhookSecret: '', erpUrl: '', mockAdminToken: '' }, context))
     .all('*', ({ request }) => staticSite ? staticSite(request) : new Response(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'Rota não encontrada.' } }), { status: 404, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } }), { detail: { hide: true } });
 }
