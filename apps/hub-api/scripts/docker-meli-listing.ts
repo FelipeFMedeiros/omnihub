@@ -88,6 +88,7 @@ try {
     allowDuplicateItem: args.includes('--allow-duplicate-item'),
     skipValidate: args.includes('--skip-validate'),
     confirmPublish: args.includes('--confirm-publish'),
+    confirmActivate: args.includes('--confirm-activate'),
     confirmPause: args.includes('--confirm-pause'),
     ...(flag('--status') ? { statusFilter: flag('--status') as 'active' | 'paused' | 'under_review' | 'payment_required' | 'inactive' | 'closed' } : {}),
     ...(limitRaw ? { limit: Number(limitRaw) } : {}),

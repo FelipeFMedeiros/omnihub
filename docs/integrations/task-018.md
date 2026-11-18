@@ -197,9 +197,30 @@ bun run docker:meli-listing -- `
   -OwnerUserId UUID_PROPRIETARIO `
   -ConnectionId UUID_CONEXAO_OFICIAL `
   -ExpectedSellerId ID_VENDEDOR_TESTE
+
+# 2.6 Inspecionar estado detalhado do anúncio criado (status, subStatus, tags, shippingMode, logisticType, stateDiagnosis e prontidão de receiver_address para a IR)
+bun run docker:meli-listing -- `
+  -Action inspect-item `
+  -ItemId MLB_REAL_CRIADO `
+  -WorkspaceId UUID_WORKSPACE `
+  -OwnerUserId UUID_PROPRIETARIO `
+  -ConnectionId UUID_CONEXAO_OFICIAL `
+  -ExpectedSellerId ID_VENDEDOR_TESTE
+
+# 2.7 Ativar/retomar anúncio de teste caso esteja em paused voluntário (idempotente se já active; PUT único sem retry cego; bloqueia under_review/moderação/sem saldo)
+bun run docker:meli-listing -- `
+  -Action activate `
+  -ItemId MLB_REAL_CRIADO `
+  -ConfirmActivate `
+  -WorkspaceId UUID_WORKSPACE `
+  -OwnerUserId UUID_PROPRIETARIO `
+  -ConnectionId UUID_CONEXAO_OFICIAL `
+  -ExpectedSellerId ID_VENDEDOR_TESTE
 ```
 
-*(Diferença entre `dry-run-publish` e `validate-publish`: `dry-run-publish` realiza apenas checagem estática local e de metadados de categoria, onde `missingRequiredAttributes = []` **não** garante aceite de `POST /items`; já `validate-publish` executa `POST /items/validate` oficial no Mercado Livre preservando `status` HTTP e `diagnostics.causes` sanitizados sem vazar tokens/PII. Em `publish`, se `list-items` detectar anúncio compatível já existente na conta do vendedor, a operação aborta com `409 EXISTING_MELI_ITEM_FOUND` antes do `POST /items`.)*
+*(Diferença entre `dry-run-publish` e `validate-publish`: `dry-run-publish` realiza apenas checagem estática local e de metadados de categoria, onde `missingRequiredAttributes = []` **não** garante aceite de `POST /items`; já `validate-publish` executa `POST /items/validate` oficial no Mercado Livre preservando `httpStatus` e `diagnostics.causes` sanitizados sem vazar tokens/PII. Conforme a documentação oficial do Mercado Livre, respostas `HTTP 400` `validation_error` cujas `causes` sejam não-vazias e **exclusivamente** `type: "warning"` — como `shipping.lost_me1_by_user` `4053` e `shipping.me2_adoption_mandatory` `4029` — são classificadas como `VALID_WITH_WARNINGS` (`warningsOnly = true`, `canProceedToPublish = true`, preservando `httpStatus: 400` sem nunca declarar `204`), permitindo avançar para `POST /items` sem necessidade de `-SkipValidate`; qualquer `type: "error"`, `type: "unknown"`, `causes: []` ou `401`/`403`/`5xx`/timeout permanece bloqueante. Em `publish`, se `list-items` detectar anúncio compatível já existente na conta do vendedor, a operação aborta com `409 EXISTING_MELI_ITEM_FOUND` antes do `POST /items`.)*
+
+*(Nota sobre `shipping.mode = "me2"` enviado vs `"not_specified"` recebido e `receiver_address` na IR: metadados de categoria com `shipping_options: ["carrier", "custom"]` indicam suporte da categoria, não habilitação automática na conta do vendedor. Caso a conta vendedora possua `status.mercadoenvios = "not_accepted"` e `shipping_preferences.modes = ["custom", "not_specified"]`, a API converte `shipping.mode` para `"not_specified"` com `shipping.tags = ["adoption_required"]`. Pedidos gerados sob `not_specified` — combinar entrega com o vendedor — podem não possuir `shipping.id` nem `receiver_address` em `/orders/:id`, hipótese em que o parser da IR falha fechado com `ADAPTER_ENRICHMENT_REQUIRED` sem jamás inventar PII. Habilitar Mercado Envios `me2` na conta de teste exige ação humana logada com o vendedor no painel do Mercado Livre.)*
 
 **Opção B — Publicação manual no painel do vendedor de teste (identificada como manual):**
 1. Autenticar no Mercado Livre com o **vendedor de teste** (perfil de navegador separado do comprador).

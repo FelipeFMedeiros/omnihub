@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import {
   AdapterError,
+  classifyMeliItemLifecycleState,
+  classifyMeliValidationResponse,
   createMeliAuthorization,
   evaluateMeliPublishReadiness,
   MeliClient,
@@ -701,5 +703,367 @@ describe('cliente de leitura com transporte simulado', () => {
     expect(verified.height).toBe(1254);
     expect(verified.meetsMinimum500x500).toBe(true);
     expect(verified.meetsRecommended1200x1200).toBe(true);
+  });
+
+  test('TASK-018: /items/validate preserva HTTP 400 e distingue warnings-only (4053/4029) de mistura error/warning, 400 vazio e tipo unknown sem exigir SkipValidate', async () => {
+    const shippingWarningsBody = {
+      message: 'Validation error',
+      error: 'validation_error',
+      status: 400,
+      cause: [
+        {
+          department: 'shipping',
+          cause_id: 4053,
+          type: 'warning',
+          code: 'shipping.lost_me1_by_user',
+          references: ['user.shipping_preferences.modes'],
+          message: 'User has not mode me1',
+        },
+        {
+          department: 'shipping',
+          cause_id: 4029,
+          type: 'warning',
+          code: 'shipping.me2_adoption_mandatory',
+          references: ['shipping.modes', 'user.shipping_preferences.option'],
+          message: 'ME2 adoption is mandatory for the user',
+        },
+      ],
+    };
+
+    // 1. Somente warnings em validation_error HTTP 400 -> VALID_WITH_WARNINGS (preserva 400 e causes, nunca declara 204)
+    const warningsOnlyClassified = classifyMeliValidationResponse(400, shippingWarningsBody);
+    expect(warningsOnlyClassified.httpStatus).toBe(400);
+    expect(warningsOnlyClassified.outcome).toBe('VALID_WITH_WARNINGS');
+    expect(warningsOnlyClassified.valid).toBe(true);
+    expect(warningsOnlyClassified.canProceedToPublish).toBe(true);
+    expect(warningsOnlyClassified.warningsOnly).toBe(true);
+    expect(warningsOnlyClassified.hasWarnings).toBe(true);
+    expect(warningsOnlyClassified.warningsCount).toBe(2);
+    expect(warningsOnlyClassified.blockingErrorsCount).toBe(0);
+    expect(warningsOnlyClassified.unknownCausesCount).toBe(0);
+    expect(warningsOnlyClassified.warnings.map(w => w.code)).toEqual([
+      'shipping.lost_me1_by_user',
+      'shipping.me2_adoption_mandatory',
+    ]);
+    expect(warningsOnlyClassified.diagnostics?.httpStatus).toBe(400);
+    expect(warningsOnlyClassified.diagnostics?.externalError).toBe('validation_error');
+    expect(warningsOnlyClassified.diagnostics?.causes).toHaveLength(2);
+
+    // 2. Mistura error + warning -> INVALID_BLOCKED (bloqueia publicação)
+    const mixedClassified = classifyMeliValidationResponse(400, {
+      message: 'Validation error',
+      error: 'validation_error',
+      status: 400,
+      cause: [
+        ...shippingWarningsBody.cause,
+        {
+          department: 'items',
+          cause_id: 145,
+          type: 'error',
+          code: 'item.pictures.without_main',
+          references: ['item.pictures'],
+          message: 'The pictures field is required',
+        },
+      ],
+    });
+    expect(mixedClassified.httpStatus).toBe(400);
+    expect(mixedClassified.outcome).toBe('INVALID_BLOCKED');
+    expect(mixedClassified.valid).toBe(false);
+    expect(mixedClassified.canProceedToPublish).toBe(false);
+    expect(mixedClassified.warningsOnly).toBe(false);
+    expect(mixedClassified.warningsCount).toBe(2);
+    expect(mixedClassified.blockingErrorsCount).toBe(1);
+    expect(mixedClassified.blockingCauses.map(c => c.code)).toEqual(['item.pictures.without_main']);
+
+    // 3. HTTP 400 com causes vazias -> INVALID_BLOCKED (bloqueia publicação)
+    const empty400Classified = classifyMeliValidationResponse(400, {
+      message: 'Validation error',
+      error: 'validation_error',
+      status: 400,
+      cause: [],
+    });
+    expect(empty400Classified.httpStatus).toBe(400);
+    expect(empty400Classified.outcome).toBe('INVALID_BLOCKED');
+    expect(empty400Classified.valid).toBe(false);
+    expect(empty400Classified.canProceedToPublish).toBe(false);
+    expect(empty400Classified.warningsOnly).toBe(false);
+    expect(empty400Classified.diagnostics?.causes).toEqual([]);
+
+    // 4. Causa com tipo desconhecido ou sem type explícito -> INVALID_BLOCKED (bloqueia publicação)
+    const unknownTypeClassified = classifyMeliValidationResponse(400, {
+      message: 'Validation error',
+      error: 'validation_error',
+      status: 400,
+      cause: [
+        {
+          department: 'shipping',
+          cause_id: 4029,
+          type: 'warning',
+          code: 'shipping.me2_adoption_mandatory',
+          references: ['shipping.modes'],
+        },
+        {
+          department: 'items',
+          cause_id: 999,
+          type: 'mystery_severity',
+          code: 'item.mystery_check',
+          references: ['item'],
+        },
+      ],
+    });
+    expect(unknownTypeClassified.outcome).toBe('INVALID_BLOCKED');
+    expect(unknownTypeClassified.valid).toBe(false);
+    expect(unknownTypeClassified.canProceedToPublish).toBe(false);
+    expect(unknownTypeClassified.warningsOnly).toBe(false);
+    expect(unknownTypeClassified.unknownCausesCount).toBe(1);
+    expect(unknownTypeClassified.blockingCauses[0]).toMatchObject({
+      type: 'unknown',
+      code: 'item.mystery_check',
+    });
+
+    // 5. E2E no MeliClient: validateTestItem + publishTestItem(validateBeforePost=true) permite publicar quando /items/validate retorna somente warnings (sem SkipValidate) e bloqueia quando há mistura
+    let validateMode: 'warnings_only' | 'mixed_error' | 'empty_400' | 'unknown_type' = 'warnings_only';
+    let postItemsCalls = 0;
+    const validateClient = new MeliClient({
+      ...defaults,
+      transport: async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/users/me') {
+          return json({ id: 900000001, site_id: 'MLB', tags: ['test_user', 'user_product_seller'] });
+        }
+        if (url.pathname === '/items/validate' && request.method === 'POST') {
+          if (validateMode === 'warnings_only') return json(shippingWarningsBody, 400);
+          if (validateMode === 'mixed_error') {
+            return json({
+              error: 'validation_error',
+              message: 'Validation error',
+              cause: [
+                ...shippingWarningsBody.cause,
+                { department: 'items', cause_id: 145, type: 'error', code: 'item.pictures.without_main', references: ['item.pictures'] },
+              ],
+            }, 400);
+          }
+          if (validateMode === 'empty_400') {
+            return json({ error: 'validation_error', message: 'Empty causes', cause: [] }, 400);
+          }
+          return json({
+            error: 'validation_error',
+            message: 'Unknown cause type',
+            cause: [{ department: 'items', code: 'item.untyped_cause' }],
+          }, 400);
+        }
+        if (url.pathname === '/items' && request.method === 'POST') {
+          postItemsCalls++;
+          return json({
+            id: 'MLB6655443322',
+            seller_id: 900000001,
+            status: 'paused',
+            category_id: 'MLB9198',
+            price: 10,
+            currency_id: 'BRL',
+            available_quantity: 5,
+            user_product_id: 'MLBU66554433',
+          }, 201);
+        }
+        return json({}, 404);
+      },
+    });
+
+    const pubInput = {
+      title: 'Item de Teste - Por Favor, Não Ofertar',
+      categoryId: 'MLB9198',
+      price: 10,
+      availableQuantity: 5,
+      shippingMode: 'me2' as const,
+      pictureUrls: ['https://hub.example.com/assets/omnihub-logo-CX7a0rgN.png'],
+      validateBeforePost: true,
+    };
+
+    const valWarningsRes = await validateClient.validateTestItem(pubInput);
+    expect(valWarningsRes.httpStatus).toBe(400);
+    expect(valWarningsRes.outcome).toBe('VALID_WITH_WARNINGS');
+    expect(valWarningsRes.warningsOnly).toBe(true);
+    expect(valWarningsRes.canProceedToPublish).toBe(true);
+
+    const publishedWithWarnings = await validateClient.publishTestItem(pubInput);
+    expect(postItemsCalls).toBe(1);
+    expect(publishedWithWarnings.id).toBe('MLB6655443322');
+    expect(publishedWithWarnings.validationOutcome).toBe('VALID_WITH_WARNINGS');
+    expect(publishedWithWarnings.validationHttpStatus).toBe(400);
+    expect(publishedWithWarnings.validationWarnings?.map(w => w.code)).toEqual([
+      'shipping.lost_me1_by_user',
+      'shipping.me2_adoption_mandatory',
+    ]);
+
+    for (const blockedMode of ['mixed_error', 'empty_400', 'unknown_type'] as const) {
+      validateMode = blockedMode;
+      const err = await rejected(validateClient.publishTestItem(pubInput), 'MELI_HTTP_ERROR');
+      expect(err.status).toBe(400);
+      expect(postItemsCalls).toBe(1);
+    }
+  });
+
+  test('TASK-018: inspectItem e activateTestItem diagnosticam sub_status/shipping/conta, ativam paused voluntário sem retry cego, são idempotentes em active e bloqueiam under_review/moderação/sem saldo/outro dono', async () => {
+    let currentItemState: Record<string, unknown> = {
+      id: 'MLB4433221100',
+      seller_id: 900000001,
+      family_name: 'Item de Teste - Por Favor, Não Ofertar',
+      category_id: 'MLB9198',
+      status: 'paused',
+      sub_status: [],
+      tags: ['test_item', 'user_product_listing', 'good_quality_thumbnail', 'APP_USR-leaked-tag-must-drop'],
+      channels: ['marketplace'],
+      buying_mode: 'buy_it_now',
+      listing_type_id: 'gold_special',
+      condition: 'new',
+      domain_id: 'MLB-TOOL_AND_CONSTRUCTION_SUPPLIES',
+      price: 10,
+      currency_id: 'BRL',
+      available_quantity: 5,
+      sold_quantity: 0,
+      user_product_id: 'MLBU44332211',
+      pictures: [{ id: 'PIC1' }],
+      attributes: [{ id: 'SELLER_SKU', value_name: 'SKU-MELI-TESTE-01' }],
+      shipping: {
+        mode: 'not_specified',
+        logistic_type: 'not_specified',
+        local_pick_up: false,
+        free_shipping: false,
+        store_pick_up: false,
+        tags: ['adoption_required'],
+      },
+    };
+    let sellerAccountStatus: Record<string, unknown> = {
+      site_status: 'active',
+      mercadoenvios: 'not_accepted',
+      required_action: '',
+      sell: { allow: true, codes: [] },
+    };
+    let putCalls = 0;
+    let putResponseOverride: (() => Response) | null = null;
+
+    const client = new MeliClient({
+      ...defaults,
+      transport: async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/users/me') {
+          return json({
+            id: 900000001,
+            site_id: 'MLB',
+            tags: ['test_user', 'user_product_seller', 'normal'],
+            status: sellerAccountStatus,
+          });
+        }
+        if (url.pathname === '/items/MLB4433221100' && request.method === 'GET') {
+          return json(currentItemState);
+        }
+        if (url.pathname === '/user-products/MLBU44332211/stock' && request.method === 'GET') {
+          return json(
+            { id: 'MLBU44332211', user_id: 900000001, locations: [{ type: 'selling_address', quantity: Number(currentItemState.available_quantity ?? 5) }] },
+            200,
+            { 'x-version': '2' },
+          );
+        }
+        if (url.pathname === '/items/MLB4433221100' && request.method === 'PUT') {
+          putCalls++;
+          const body = await request.json() as Record<string, unknown>;
+          expect(body).toEqual({ status: 'active' });
+          if (putResponseOverride) return putResponseOverride();
+          currentItemState = { ...currentItemState, status: 'active', sub_status: [] };
+          return json(currentItemState, 200);
+        }
+        return json({}, 404);
+      },
+    });
+
+    // 1. Inspeção de item em paused voluntário (sub_status=[]) com shipping.mode=not_specified e mercadoenvios=not_accepted
+    const inspectedPaused = await client.inspectItem('MLB4433221100');
+    expect(inspectedPaused.status).toBe('paused');
+    expect(inspectedPaused.subStatus).toEqual([]);
+    expect(inspectedPaused.itemTags).toEqual(['test_item', 'user_product_listing', 'good_quality_thumbnail']);
+    expect(inspectedPaused.shippingMode).toBe('not_specified');
+    expect(inspectedPaused.shippingLogisticType).toBe('not_specified');
+    expect(inspectedPaused.shippingTags).toEqual(['adoption_required']);
+    expect(inspectedPaused.sellerAccountStatus.mercadoEnviosStatus).toBe('not_accepted');
+    expect(inspectedPaused.stateDiagnosis).toMatchObject({
+      category: 'PAUSED_VOLUNTARY',
+      canActivate: true,
+      isAlreadyActive: false,
+      reasonCode: 'PAUSED_VOLUNTARY',
+      irAddressReadiness: 'NOT_SPECIFIED_RISK_NO_RECEIVER_ADDRESS',
+      shippingAdvisoryCodes: [
+        'shipping.mode_not_specified',
+        'shipping.adoption_required',
+        'seller.mercadoenvios_not_accepted',
+      ],
+    });
+
+    // 2. Bloqueia under_review / picture_downloading_pending sem chamar PUT
+    currentItemState = { ...currentItemState, status: 'paused', sub_status: ['picture_downloading_pending'] };
+    await rejected(client.activateTestItem('MLB4433221100', { expectedSku: 'SKU-MELI-TESTE-01', expectedAvailableQuantity: 5 }), 'MELI_ITEM_UNDER_REVIEW');
+    expect(putCalls).toBe(0);
+
+    currentItemState = { ...currentItemState, status: 'under_review', sub_status: ['waiting_for_patch'] };
+    await rejected(client.activateTestItem('MLB4433221100', { expectedSku: 'SKU-MELI-TESTE-01', expectedAvailableQuantity: 5 }), 'MELI_ITEM_UNDER_REVIEW');
+    expect(putCalls).toBe(0);
+
+    // 3. Bloqueia moderação / forbidden / conta restrita sem chamar PUT
+    currentItemState = { ...currentItemState, status: 'paused', sub_status: ['forbidden'] };
+    await rejected(client.activateTestItem('MLB4433221100', { expectedSku: 'SKU-MELI-TESTE-01', expectedAvailableQuantity: 5 }), 'MELI_ITEM_BLOCKED_OR_MODERATED');
+    expect(putCalls).toBe(0);
+
+    currentItemState = { ...currentItemState, status: 'paused', sub_status: [] };
+    sellerAccountStatus = { ...sellerAccountStatus, sell: { allow: false, codes: ['pending_identity'] } };
+    await rejected(client.activateTestItem('MLB4433221100', { expectedSku: 'SKU-MELI-TESTE-01', expectedAvailableQuantity: 5 }), 'MELI_ITEM_BLOCKED_OR_MODERATED');
+    expect(putCalls).toBe(0);
+    sellerAccountStatus = { ...sellerAccountStatus, sell: { allow: true, codes: [] } };
+
+    // 4. Bloqueia falta de saldo ou item closed sem chamar PUT
+    currentItemState = { ...currentItemState, status: 'paused', sub_status: ['out_of_stock'], available_quantity: 0 };
+    await rejected(client.activateTestItem('MLB4433221100', { expectedSku: 'SKU-MELI-TESTE-01', expectedAvailableQuantity: 5 }), 'MELI_ITEM_OUT_OF_STOCK');
+    expect(putCalls).toBe(0);
+
+    currentItemState = { ...currentItemState, status: 'closed', sub_status: [], available_quantity: 5 };
+    await rejected(client.activateTestItem('MLB4433221100', { expectedSku: 'SKU-MELI-TESTE-01', expectedAvailableQuantity: 5 }), 'MELI_ITEM_CLOSED');
+    expect(putCalls).toBe(0);
+
+    // 5. Falha 503 no PUT /items/:id NÃO faz retry cego (putCalls incrementa exatamente 1 vez)
+    currentItemState = { ...currentItemState, status: 'paused', sub_status: [], available_quantity: 5 };
+    putResponseOverride = () => json({ message: 'service unavailable', error: 'internal_error' }, 503);
+    await rejected(client.activateTestItem('MLB4433221100', { expectedSku: 'SKU-MELI-TESTE-01', expectedAvailableQuantity: 5 }), 'MELI_HTTP_ERROR');
+    expect(putCalls).toBe(1);
+
+    // 6. Se o PUT retornar 200 mas a releitura mostrar que o anúncio permaneceu paused/under_review, falha fechado com MELI_ITEM_ACTIVATION_FAILED
+    putResponseOverride = () => {
+      currentItemState = { ...currentItemState, status: 'paused', sub_status: ['waiting_for_patch'] };
+      return json({ ...currentItemState, status: 'active', sub_status: [] }, 200);
+    };
+    await rejected(client.activateTestItem('MLB4433221100', { expectedSku: 'SKU-MELI-TESTE-01', expectedAvailableQuantity: 5 }), 'MELI_ITEM_ACTIVATION_FAILED');
+    expect(putCalls).toBe(2);
+
+    // 7. Ativação bem-sucedida a partir de paused voluntário executa 1 PUT e confirma active na releitura
+    putResponseOverride = null;
+    currentItemState = { ...currentItemState, status: 'paused', sub_status: [], available_quantity: 5 };
+    const activated = await client.activateTestItem('MLB4433221100', {
+      expectedSku: 'SKU-MELI-TESTE-01',
+      expectedAvailableQuantity: 5,
+    });
+    expect(putCalls).toBe(3);
+    expect(activated.action).toBe('ACTIVATED');
+    expect(activated.putExecuted).toBe(true);
+    expect(activated.previousStatus).toBe('paused');
+    expect(activated.currentStatus).toBe('active');
+    expect(activated.after.status).toBe('active');
+    expect(activated.after.stateDiagnosis.category).toBe('ACTIVE');
+
+    // 8. Chamada subsequente com item já active é idempotente (ALREADY_ACTIVE, putExecuted=false, sem novo PUT)
+    const idempotent = await client.activateTestItem('MLB4433221100', {
+      expectedSku: 'SKU-MELI-TESTE-01',
+      expectedAvailableQuantity: 5,
+    });
+    expect(putCalls).toBe(3);
+    expect(idempotent.action).toBe('ALREADY_ACTIVE');
+    expect(idempotent.putExecuted).toBe(false);
+    expect(idempotent.currentStatus).toBe('active');
   });
 });

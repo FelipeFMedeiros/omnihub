@@ -116,5 +116,26 @@ $saleTermsFile = Join-Path $f14.Folder 'terms.json'
 [IO.File]::WriteAllText($saleTermsFile, '[{"id":"WARRANTY_TYPE","value_name":"Sem garantia"}]', $utf8)
 Invoke-ListingExpectFailure 'reject-both-sale-terms-json-and-file' @('-SaleTermsJson', '[{"id":"WARRANTY_TYPE","value_name":"Sem garantia"}]', '-SaleTermsFile', $saleTermsFile) $f14
 
+function Invoke-ListingActionExpectFailure([string]$CaseName, [string]$ActionName, [string[]]$ExtraArgs, [hashtable]$Fixture) {
+  $argsList = @('-NoProfile', '-File', $listingScript, '-ConfigPath', $Fixture.Config, '-Action', $ActionName, '-WorkspaceId', $ws1, '-OwnerUserId', $owner, '-ConnectionId', $conn, '-ExpectedSellerId', '12345') + $ExtraArgs
+  $ErrorActionPreference = 'Continue'
+  $out = (& powershell @argsList 2>&1 | Out-String)
+  $code = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  Assert-True ($code -ne 0) "$CaseName expected non-zero exit code."
+  Assert-True (!$out.Contains('synthetic-key-material-preserve')) "$CaseName leaked keyring material."
+  $script:passed++
+  Write-Output "PASS $CaseName"
+}
+
+$f15 = New-FixtureFolder 'reject-activate-missing-item-id'
+Invoke-ListingActionExpectFailure 'reject-activate-without-item-id' 'activate' @('-ConfirmActivate') $f15
+
+$f16 = New-FixtureFolder 'reject-activate-missing-confirm'
+Invoke-ListingActionExpectFailure 'reject-activate-without-confirm' 'activate' @('-ItemId', 'MLB9998887771') $f16
+
+$f17 = New-FixtureFolder 'reject-conflicting-activate-pause-confirm'
+Invoke-ListingActionExpectFailure 'reject-both-confirm-activate-and-pause' 'activate' @('-ItemId', 'MLB9998887771', '-ConfirmActivate', '-ConfirmPause') $f17
+
 Remove-Item -LiteralPath $root -Recurse -Force
 Write-Output "$passed provisioner & image-backup configuration guard cases passed; no real containers, databases or credentials were used."

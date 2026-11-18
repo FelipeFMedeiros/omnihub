@@ -26,6 +26,7 @@ export type MeliListingOperatorAction =
   | 'validate-publish'
   | 'publish'
   | 'bind-item'
+  | 'activate'
   | 'pause';
 
 export interface MeliListingOperatorInput {
@@ -52,6 +53,7 @@ export interface MeliListingOperatorInput {
   readonly allowDuplicateItem?: boolean;
   readonly skipValidate?: boolean;
   readonly confirmPublish?: boolean;
+  readonly confirmActivate?: boolean;
   readonly confirmPause?: boolean;
   readonly statusFilter?: 'active' | 'paused' | 'under_review' | 'payment_required' | 'inactive' | 'closed';
   readonly limit?: number;
@@ -181,12 +183,39 @@ export async function executeMeliListingOperatorAction(
 
   if (input.action === 'inspect-item') {
     if (!input.itemId?.trim()) throw new HubError(422, 'MELI_OP_MISSING_ARGUMENT', 'Argumento explícito obrigatório: --item-id.');
+    const existingMappings = await db.select().from(spokeMappings).where(and(
+      eq(spokeMappings.workspaceId, input.workspaceId),
+      eq(spokeMappings.connectionId, input.connectionId),
+    ));
+    const boundMapping = existingMappings.find(m => m.externalItemId === input.itemId!.trim()) ?? null;
     return store.use(context, input.connectionId, async (meli) => {
-      const item = await meli.inspectItem(input.itemId!);
+      const item = await meli.inspectItem(input.itemId!.trim());
       return {
         checkedAt: new Date().toISOString(),
         custodyMode: 'hub_connection_credential_store_lease',
         item,
+        stateDiagnosis: item.stateDiagnosis,
+        shippingAndIrDiagnosis: {
+          itemShippingMode: item.shippingMode,
+          itemShippingLogisticType: item.shippingLogisticType,
+          itemShippingTags: item.shippingTags,
+          sellerMercadoEnviosStatus: item.sellerAccountStatus.mercadoEnviosStatus,
+          irAddressReadiness: item.stateDiagnosis.irAddressReadiness,
+          requiresSellerPanelForMe2:
+            item.sellerAccountStatus.mercadoEnviosStatus === 'not_accepted' ||
+            item.shippingTags.includes('adoption_required'),
+          guidance: item.stateDiagnosis.irAddressReadiness === 'NOT_SPECIFIED_RISK_NO_RECEIVER_ADDRESS'
+            ? 'Anúncio com shipping.mode=not_specified (combinar entrega com o vendedor): caso o pedido oficial omita shipping.id e receiver_address em /orders/:id, a compilação IR falhará fechado com ADAPTER_ENRICHMENT_REQUIRED sem inventar PII. Habilitar ME2 exige ação humana na conta do vendedor no painel Mercado Livre.'
+            : 'Modo de envio configurado no anúncio; a presença efetiva de receiver_address será conferida na consulta autorizada /orders/:id e /shipments/:id após a compra.',
+        },
+        boundMapping: boundMapping ? {
+          id: boundMapping.id,
+          productId: boundMapping.productId,
+          externalItemId: boundMapping.externalItemId,
+          externalVariantId: boundMapping.externalVariantId,
+          externalSku: boundMapping.externalSku,
+          syncEnabled: boundMapping.syncEnabled,
+        } : null,
         recommendedSyncEnabled: item.stockModel === 'unsupported_multi_origin' ? 'N' : 'Y',
       };
     });
@@ -282,6 +311,74 @@ export async function executeMeliListingOperatorAction(
     };
   }
 
+  if (input.action === 'activate') {
+    if (!input.confirmActivate) {
+      throw new HubError(422, 'CONFIRMATION_REQUIRED', 'Passe --confirm-activate para ativar/retomar o anúncio de teste.');
+    }
+    const itemId = input.itemId?.trim() ?? '';
+    if (!itemId) {
+      throw new HubError(422, 'MELI_OP_MISSING_ARGUMENT', 'Argumento explícito obrigatório: --item-id.');
+    }
+    if (itemId === 'MLB1234567890' || /^sandbox-/i.test(itemId)) {
+      throw new HubError(422, 'SYNTHETIC_ITEM_FORBIDDEN', 'Identificador sintético de demonstração não pode ser ativado em conexão oficial.');
+    }
+    const [product] = await db.select().from(products).where(and(eq(products.workspaceId, input.workspaceId), eq(products.sku, sku)));
+    if (!product) {
+      throw new HubError(404, 'CANONICAL_PRODUCT_NOT_FOUND', `Produto canônico ${sku} ainda não provisionado neste negócio.`);
+    }
+    const canonicalAvailable = Math.max(0, product.currentStock - product.reservedStock - product.safetyStock);
+    if (canonicalAvailable < 1) {
+      throw new HubError(409, 'INSUFFICIENT_CANONICAL_STOCK', 'Saldo canônico disponível insuficiente para ativar o anúncio de teste.');
+    }
+
+    const existingMappings = await db.select().from(spokeMappings).where(and(
+      eq(spokeMappings.workspaceId, input.workspaceId),
+      eq(spokeMappings.connectionId, input.connectionId),
+    ));
+    const boundMapping = existingMappings.find(m => m.externalItemId === itemId) ?? null;
+    if (boundMapping && boundMapping.productId !== product.id) {
+      throw new HubError(409, 'SPOKE_MAPPING_CONFLICT', 'Anúncio está vinculado a outro produto canônico.');
+    }
+    if (!boundMapping && existingMappings.length > 0 && !input.allowExistingMapping) {
+      throw new HubError(409, 'SPOKE_MAPPING_CONFLICT', 'A conexão oficial possui outro anúncio vinculado; revise antes de ativar item diferente.');
+    }
+
+    const activation = await store.use(context, input.connectionId, async (meli) =>
+      meli.activateTestItem(itemId, {
+        expectedSku: product.sku,
+        expectedAvailableQuantity: canonicalAvailable,
+      }),
+    );
+
+    return {
+      checkedAt: new Date().toISOString(),
+      custodyMode: 'hub_connection_credential_store_lease',
+      workspaceId: input.workspaceId,
+      connectionId: input.connectionId,
+      canonicalSku: product.sku,
+      canonicalAvailableStock: canonicalAvailable,
+      mappingBound: boundMapping ? {
+        id: boundMapping.id,
+        productId: boundMapping.productId,
+        externalItemId: boundMapping.externalItemId,
+        externalVariantId: boundMapping.externalVariantId,
+        externalSku: boundMapping.externalSku,
+        syncEnabled: boundMapping.syncEnabled,
+      } : null,
+      activation,
+      shippingAndIrDiagnosis: {
+        itemShippingMode: activation.after.shippingMode,
+        itemShippingLogisticType: activation.after.shippingLogisticType,
+        itemShippingTags: activation.after.shippingTags,
+        sellerMercadoEnviosStatus: activation.after.sellerAccountStatus.mercadoEnviosStatus,
+        irAddressReadiness: activation.after.stateDiagnosis.irAddressReadiness,
+        requiresSellerPanelForMe2:
+          activation.after.sellerAccountStatus.mercadoEnviosStatus === 'not_accepted' ||
+          activation.after.shippingTags.includes('adoption_required'),
+      },
+    };
+  }
+
   if (input.action === 'dry-run-publish' || input.action === 'validate-publish' || input.action === 'publish') {
     const [product] = await db.select().from(products).where(and(eq(products.workspaceId, input.workspaceId), eq(products.sku, sku)));
     if (!product) throw new HubError(404, 'CANONICAL_PRODUCT_NOT_FOUND', `Produto canônico ${sku} ainda não provisionado neste negócio.`);
@@ -368,6 +465,7 @@ export async function executeMeliListingOperatorAction(
           matchingItems: sellerSearch.matchingItems.map(i => ({
             id: i.id,
             status: i.status,
+            subStatus: i.subStatus,
             sellerSku: i.sellerSku,
             title: i.title,
             familyName: i.familyName,
@@ -385,7 +483,7 @@ export async function executeMeliListingOperatorAction(
 
       if (input.action === 'validate-publish') {
         const officialValidation = await meli.validateTestItem(publishInput);
-        if (!officialValidation.valid) {
+        if (!officialValidation.canProceedToPublish) {
           throw new AdapterError(
             'MELI_HTTP_ERROR',
             'Validação oficial POST /items/validate recusou o payload; confira diagnostics.causes.',
@@ -396,6 +494,7 @@ export async function executeMeliListingOperatorAction(
         return {
           ...basePlan,
           officialValidation,
+          officialValidationWarnings: officialValidation.warnings,
         };
       }
 
@@ -420,7 +519,7 @@ export async function executeMeliListingOperatorAction(
       let officialValidation = null;
       if (!input.skipValidate) {
         officialValidation = await meli.validateTestItem(publishInput);
-        if (!officialValidation.valid) {
+        if (!officialValidation.canProceedToPublish) {
           throw new AdapterError(
             'MELI_HTTP_ERROR',
             'Validação oficial POST /items/validate recusou o payload antes da publicação.',
@@ -434,7 +533,10 @@ export async function executeMeliListingOperatorAction(
       const inspected = await meli.inspectItem(published.id);
       return {
         ...basePlan,
-        ...(officialValidation ? { officialValidation } : {}),
+        ...(officialValidation ? {
+          officialValidation,
+          officialValidationWarnings: officialValidation.warnings,
+        } : {}),
         published,
         inspected,
         recommendedSyncEnabled: inspected.stockModel === 'unsupported_multi_origin' ? 'N' : 'Y',
@@ -456,6 +558,6 @@ export async function executeMeliListingOperatorAction(
   throw new HubError(
     422,
     'MELI_OP_UNKNOWN_ACTION',
-    'Ações: inspect-seller, predict-category, inspect-category, list-items, inspect-item, dry-run-publish, validate-publish, publish, bind-item, pause.',
+    'Ações: inspect-seller, predict-category, inspect-category, list-items, inspect-item, dry-run-publish, validate-publish, publish, bind-item, activate, pause.',
   );
 }

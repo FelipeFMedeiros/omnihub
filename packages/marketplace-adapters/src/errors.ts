@@ -2,12 +2,13 @@ export type AdapterErrorCode =
   | 'ADAPTER_INVALID_PAYLOAD' | 'ADAPTER_INVALID_CONTEXT' | 'ADAPTER_ENRICHMENT_REQUIRED'
   | 'ADAPTER_RESOURCE_MISMATCH' | 'ADAPTER_UNSUPPORTED_ORDER' | 'UNMAPPED_SPOKE_SKU'
   | 'IR_SEMANTIC_VALIDATION_ERROR' | 'MELI_INVALID_CONFIGURATION' | 'MELI_OAUTH_CALLBACK_REJECTED'
-  | 'MELI_NETWORK_ERROR' | 'MELI_HTTP_ERROR' | 'MELI_INVALID_RESPONSE' | 'MELI_TOKEN_PERSISTENCE_FAILED' | 'REAUTH_REQUIRED';
+  | 'MELI_NETWORK_ERROR' | 'MELI_HTTP_ERROR' | 'MELI_INVALID_RESPONSE' | 'MELI_TOKEN_PERSISTENCE_FAILED' | 'REAUTH_REQUIRED'
+  | 'MELI_ITEM_UNDER_REVIEW' | 'MELI_ITEM_BLOCKED_OR_MODERATED' | 'MELI_ITEM_OUT_OF_STOCK' | 'MELI_ITEM_CLOSED' | 'MELI_ITEM_ACTIVATION_FAILED';
 
 export interface AdapterErrorCauseItem {
   readonly department?: string;
   readonly causeId?: number;
-  readonly type: 'error' | 'warning';
+  readonly type: 'error' | 'warning' | 'unknown';
   readonly code: string;
   readonly references: readonly string[];
   readonly message?: string;

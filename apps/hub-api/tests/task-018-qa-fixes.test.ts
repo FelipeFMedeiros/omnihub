@@ -1557,4 +1557,428 @@ describe.skipIf(!testDatabaseUrl)('TASK-018 — Regressões QA (BUG-1A, BUG-1B, 
     }) as { action: string };
     expect(bind2.action).toBe('PRESERVED_EXISTING');
   });
+
+  test('TASK-018 (Ativação Custodiada e Avisos /items/validate): executeMeliListingOperatorAction permite validate-publish/publish com warnings-only (400 preservado, sem SkipValidate), diagnostica shipping not_specified e ativa item paused voluntário com idempotência e guardas de spoofing/moderação', async () => {
+    const sellerId = '3840099222';
+    const appId = '777888999';
+    const setup = await seedProvisionedBusiness('act-warn', sellerId);
+
+    const realDistLogoPath = fileURLToPath(new URL('../../web-dashboard/dist/assets/omnihub-logo-CX7a0rgN.png', import.meta.url));
+    const realLogoBytes = new Uint8Array(await readFile(realDistLogoPath));
+
+    let sellerItemIds: string[] = [];
+    let validateScenario: 'warnings_only' | 'mixed_error_warning' | 'empty_causes_400' | 'unknown_cause_400' = 'warnings_only';
+    let publishCalls = 0;
+    let putItemCalls = 0;
+    let itemStatus = 'paused';
+    let itemSubStatus: string[] = [];
+    let itemAvailableQty = 5;
+
+    const meliTransport = async (request: Request): Promise<Response> => {
+      const url = new URL(request.url);
+      if (url.pathname === '/users/me') {
+        return Response.json({
+          id: Number(sellerId),
+          site_id: 'MLB',
+          tags: ['test_user', 'user_product_seller', 'normal'],
+          status: {
+            site_status: 'active',
+            mercadoenvios: 'not_accepted',
+            required_action: '',
+            sell: { allow: true, codes: [] },
+          },
+        });
+      }
+      if (url.pathname === '/categories/MLB9198') {
+        return Response.json({
+          id: 'MLB9198',
+          name: 'Outros',
+          settings: {
+            listing_allowed: true,
+            buying_modes: ['auction', 'buy_it_now'],
+            shipping_options: ['carrier', 'custom'],
+            item_conditions: ['new', 'used'],
+            max_pictures_per_item: 12,
+            max_title_length: 60,
+            minimum_price: 0,
+            catalog_domain: 'MLB-TOOL_AND_CONSTRUCTION_SUPPLIES',
+          },
+        });
+      }
+      if (url.pathname === '/categories/MLB9198/attributes') {
+        return Response.json([
+          { id: 'BRAND', name: 'Marca', value_type: 'string', tags: { required: true, catalog_required: true } },
+          { id: 'MODEL', name: 'Modelo', value_type: 'string', tags: { required: true, catalog_required: true } },
+          { id: 'EMPTY_GTIN_REASON', name: 'Motivo de GTIN vazio', value_type: 'list', tags: { conditional_required: true } },
+        ]);
+      }
+      if (url.pathname === `/users/${sellerId}/items/search`) {
+        return Response.json({
+          seller_id: sellerId,
+          results: sellerItemIds,
+          paging: { total: sellerItemIds.length, limit: 20, offset: 0 },
+        });
+      }
+      if (url.pathname === '/items/MLB8889990002' && request.method === 'GET') {
+        return Response.json({
+          id: 'MLB8889990002',
+          seller_id: Number(sellerId),
+          family_name: 'Item de Teste - Por Favor, Não Ofertar',
+          category_id: 'MLB9198',
+          status: itemStatus,
+          sub_status: itemSubStatus,
+          tags: ['test_item', 'user_product_listing', 'good_quality_thumbnail'],
+          channels: ['marketplace'],
+          buying_mode: 'buy_it_now',
+          listing_type_id: 'gold_special',
+          condition: 'new',
+          price: 10,
+          currency_id: 'BRL',
+          available_quantity: itemAvailableQty,
+          sold_quantity: 0,
+          user_product_id: 'MLBU44556678',
+          pictures: [{ id: 'PIC-1' }],
+          attributes: [{ id: 'SELLER_SKU', value_name: setup.sku }],
+          shipping: {
+            mode: 'not_specified',
+            logistic_type: 'not_specified',
+            local_pick_up: false,
+            free_shipping: false,
+            store_pick_up: false,
+            tags: ['adoption_required'],
+          },
+        });
+      }
+      if (url.pathname === '/items/MLB8889990002' && request.method === 'PUT') {
+        putItemCalls++;
+        const body = await request.json() as Record<string, unknown>;
+        expect(body).toEqual({ status: 'active' });
+        itemStatus = 'active';
+        itemSubStatus = [];
+        return Response.json({
+          id: 'MLB8889990002',
+          seller_id: Number(sellerId),
+          status: 'active',
+          sub_status: [],
+        });
+      }
+      if (url.pathname === '/user-products/MLBU44556678/stock') {
+        return new Response(
+          JSON.stringify({ id: 'MLBU44556678', user_id: Number(sellerId), locations: [{ type: 'selling_address', quantity: itemAvailableQty }] }),
+          { status: 200, headers: { 'x-version': '4' } },
+        );
+      }
+      if (url.pathname === '/items/MLB9990008888') {
+        return Response.json({
+          id: 'MLB9990008888',
+          seller_id: 666666666,
+          family_name: 'Item de Teste - Por Favor, Não Ofertar',
+          category_id: 'MLB9198',
+          status: 'paused',
+          sub_status: [],
+          price: 10,
+          currency_id: 'BRL',
+          available_quantity: 5,
+        });
+      }
+      if (url.pathname === '/items/validate' && request.method === 'POST') {
+        const shippingWarnings = [
+          {
+            department: 'shipping',
+            cause_id: 4053,
+            type: 'warning',
+            code: 'shipping.lost_me1_by_user',
+            references: ['user.shipping_preferences.modes'],
+            message: 'User has not mode me1',
+          },
+          {
+            department: 'shipping',
+            cause_id: 4029,
+            type: 'warning',
+            code: 'shipping.me2_adoption_mandatory',
+            references: ['shipping.modes', 'user.shipping_preferences.option'],
+            message: 'ME2 adoption is mandatory for the user',
+          },
+        ];
+        if (validateScenario === 'warnings_only') {
+          return Response.json({
+            message: 'Validation error',
+            error: 'validation_error',
+            status: 400,
+            cause: shippingWarnings,
+          }, { status: 400 });
+        }
+        if (validateScenario === 'mixed_error_warning') {
+          return Response.json({
+            message: 'Validation error',
+            error: 'validation_error',
+            status: 400,
+            cause: [
+              ...shippingWarnings,
+              {
+                department: 'items',
+                cause_id: 145,
+                type: 'error',
+                code: 'item.pictures.without_main',
+                references: ['item.pictures'],
+                message: 'The pictures field is required',
+              },
+            ],
+          }, { status: 400 });
+        }
+        if (validateScenario === 'empty_causes_400') {
+          return Response.json({
+            message: 'Validation error',
+            error: 'validation_error',
+            status: 400,
+            cause: [],
+          }, { status: 400 });
+        }
+        return Response.json({
+          message: 'Validation error',
+          error: 'validation_error',
+          status: 400,
+          cause: [{ department: 'shipping', cause_id: 9999, type: 'unknown_severity', code: 'shipping.unknown_rule' }],
+        }, { status: 400 });
+      }
+      if (url.pathname === '/items' && request.method === 'POST') {
+        publishCalls++;
+        sellerItemIds = ['MLB8889990002'];
+        return Response.json({
+          id: 'MLB8889990002',
+          seller_id: Number(sellerId),
+          status: 'paused',
+          category_id: 'MLB9198',
+          price: 10,
+          currency_id: 'BRL',
+          available_quantity: 5,
+          user_product_id: 'MLBU44556678',
+          permalink: 'https://produto.mercadolivre.com.br/MLB-8889990002-item-de-teste-_JM',
+        }, { status: 201 });
+      }
+      return Response.json({}, { status: 404 });
+    };
+
+    const pictureTransport = async (request: Request): Promise<Response> => {
+      const url = new URL(request.url);
+      if (url.origin === 'https://hub-public.example.com' && url.pathname.startsWith('/assets/omnihub-logo-')) {
+        return new Response(realLogoBytes, { status: 200, headers: { 'Content-Type': 'image/png' } });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const store = new ConnectionCredentialStore(conn.db, cipher, {
+      clientId: appId,
+      clientSecret: 'meli-client-secret-test-value-ok',
+      redirectUri: 'https://hub-public.example.com/api/oauth/meli/callback',
+      publicHubUrl: 'https://hub-public.example.com',
+      returnUrl: 'https://hub-public.example.com/connections',
+      transport: meliTransport,
+    });
+
+    const baseOp = {
+      workspaceId: setup.workspaceId,
+      ownerId: setup.userId,
+      connectionId: setup.connectionId,
+      expectedSellerId: sellerId,
+      sku: setup.sku,
+      categoryId: 'MLB9198',
+      shippingMode: 'me2' as const,
+      attributes: [
+        { id: 'BRAND', value_name: 'Genérica' },
+        { id: 'MODEL', value_name: 'Item de Teste' },
+        { id: 'EMPTY_GTIN_REASON', value_id: '17055160', value_name: 'O produto não tem código cadastrado' },
+        { id: 'SELLER_SKU', value_name: setup.sku },
+      ],
+      dashboardDistDir: fileURLToPath(new URL('../../web-dashboard/dist', import.meta.url)),
+      pictureTransport,
+    };
+
+    // 1. Mistura error+warning, 400 vazio e tipo unknown continuam bloqueando validate-publish e publish
+    for (const badScenario of ['mixed_error_warning', 'empty_causes_400', 'unknown_cause_400'] as const) {
+      validateScenario = badScenario;
+      await expect(
+        executeMeliListingOperatorAction(conn.db, store, {
+          ...baseOp,
+          action: 'validate-publish',
+          useAppTestPicture: true,
+        }),
+      ).rejects.toMatchObject({ status: 400, code: 'MELI_HTTP_ERROR' });
+
+      await expect(
+        executeMeliListingOperatorAction(conn.db, store, {
+          ...baseOp,
+          action: 'publish',
+          useAppTestPicture: true,
+          confirmPublish: true,
+        }),
+      ).rejects.toMatchObject({ status: 400, code: 'MELI_HTTP_ERROR' });
+      expect(publishCalls).toBe(0);
+    }
+
+    // 2. Com warnings-only (4053/4029), validate-publish preserva httpStatus=400 e causes, e publish sucede SEM exigir skipValidate!
+    validateScenario = 'warnings_only';
+    const validatedWarningsOnly = await executeMeliListingOperatorAction(conn.db, store, {
+      ...baseOp,
+      action: 'validate-publish',
+      useAppTestPicture: true,
+    }) as {
+      officialValidation: {
+        httpStatus: number;
+        outcome: string;
+        valid: boolean;
+        canProceedToPublish: boolean;
+        warningsOnly: boolean;
+        warningsCount: number;
+      };
+      officialValidationWarnings: { code: string; type: string }[];
+    };
+    expect(validatedWarningsOnly.officialValidation.httpStatus).toBe(400);
+    expect(validatedWarningsOnly.officialValidation.outcome).toBe('VALID_WITH_WARNINGS');
+    expect(validatedWarningsOnly.officialValidation.valid).toBe(true);
+    expect(validatedWarningsOnly.officialValidation.canProceedToPublish).toBe(true);
+    expect(validatedWarningsOnly.officialValidation.warningsOnly).toBe(true);
+    expect(validatedWarningsOnly.officialValidation.warningsCount).toBe(2);
+    expect(validatedWarningsOnly.officialValidationWarnings.map(w => w.code)).toEqual([
+      'shipping.lost_me1_by_user',
+      'shipping.me2_adoption_mandatory',
+    ]);
+
+    const publishedWithWarnings = await executeMeliListingOperatorAction(conn.db, store, {
+      ...baseOp,
+      action: 'publish',
+      useAppTestPicture: true,
+      confirmPublish: true,
+    }) as {
+      officialValidation: { httpStatus: number; outcome: string; warningsOnly: boolean };
+      officialValidationWarnings: { code: string }[];
+      published: { id: string; status: string };
+      inspected: { status: string; shippingMode: string; shippingTags: string[]; stateDiagnosis: { category: string; irAddressReadiness: string } };
+    };
+    expect(publishCalls).toBe(1);
+    expect(publishedWithWarnings.officialValidation.httpStatus).toBe(400);
+    expect(publishedWithWarnings.officialValidation.outcome).toBe('VALID_WITH_WARNINGS');
+    expect(publishedWithWarnings.officialValidation.warningsOnly).toBe(true);
+    expect(publishedWithWarnings.published.id).toBe('MLB8889990002');
+    expect(publishedWithWarnings.inspected.status).toBe('paused');
+    expect(publishedWithWarnings.inspected.shippingMode).toBe('not_specified');
+    expect(publishedWithWarnings.inspected.shippingTags).toEqual(['adoption_required']);
+    expect(publishedWithWarnings.inspected.stateDiagnosis.category).toBe('PAUSED_VOLUNTARY');
+    expect(publishedWithWarnings.inspected.stateDiagnosis.irAddressReadiness).toBe('NOT_SPECIFIED_RISK_NO_RECEIVER_ADDRESS');
+
+    // 3. Vincula o anúncio e inspeciona diagnóstico detalhado
+    await executeMeliListingOperatorAction(conn.db, store, {
+      ...baseOp,
+      action: 'bind-item',
+      itemId: 'MLB8889990002',
+    });
+
+    const inspectOut = await executeMeliListingOperatorAction(conn.db, store, {
+      ...baseOp,
+      action: 'inspect-item',
+      itemId: 'MLB8889990002',
+    }) as {
+      stateDiagnosis: { category: string; canActivate: boolean };
+      shippingAndIrDiagnosis: {
+        itemShippingMode: string;
+        sellerMercadoEnviosStatus: string;
+        irAddressReadiness: string;
+        requiresSellerPanelForMe2: boolean;
+      };
+      boundMapping: { externalItemId: string; syncEnabled: string } | null;
+    };
+    expect(inspectOut.stateDiagnosis.category).toBe('PAUSED_VOLUNTARY');
+    expect(inspectOut.stateDiagnosis.canActivate).toBe(true);
+    expect(inspectOut.shippingAndIrDiagnosis).toMatchObject({
+      itemShippingMode: 'not_specified',
+      sellerMercadoEnviosStatus: 'not_accepted',
+      irAddressReadiness: 'NOT_SPECIFIED_RISK_NO_RECEIVER_ADDRESS',
+      requiresSellerPanelForMe2: true,
+    });
+    expect(inspectOut.boundMapping?.externalItemId).toBe('MLB8889990002');
+
+    // 4. Guardas de activate: exige confirmActivate, recusa ID sintético, outro vendedor, under_review e bloqueio
+    await expect(
+      executeMeliListingOperatorAction(conn.db, store, {
+        ...baseOp,
+        action: 'activate',
+        itemId: 'MLB8889990002',
+      }),
+    ).rejects.toMatchObject({ status: 422, code: 'CONFIRMATION_REQUIRED' });
+
+    await expect(
+      executeMeliListingOperatorAction(conn.db, store, {
+        ...baseOp,
+        action: 'activate',
+        itemId: 'MLB1234567890',
+        confirmActivate: true,
+      }),
+    ).rejects.toMatchObject({ status: 422, code: 'SYNTHETIC_ITEM_FORBIDDEN' });
+
+    await expect(
+      executeMeliListingOperatorAction(conn.db, store, {
+        ...baseOp,
+        action: 'activate',
+        itemId: 'MLB9990008888',
+        allowExistingMapping: true,
+        confirmActivate: true,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'ADAPTER_RESOURCE_MISMATCH' });
+
+    itemSubStatus = ['picture_downloading_pending'];
+    await expect(
+      executeMeliListingOperatorAction(conn.db, store, {
+        ...baseOp,
+        action: 'activate',
+        itemId: 'MLB8889990002',
+        confirmActivate: true,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'MELI_ITEM_UNDER_REVIEW' });
+    expect(putItemCalls).toBe(0);
+
+    itemSubStatus = ['forbidden'];
+    await expect(
+      executeMeliListingOperatorAction(conn.db, store, {
+        ...baseOp,
+        action: 'activate',
+        itemId: 'MLB8889990002',
+        confirmActivate: true,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'MELI_ITEM_BLOCKED_OR_MODERATED' });
+    expect(putItemCalls).toBe(0);
+
+    // 5. Ativa item paused voluntário (1 PUT + releitura) e confirma idempotência quando já active (0 novos PUTs)
+    itemSubStatus = [];
+    const act1 = await executeMeliListingOperatorAction(conn.db, store, {
+      ...baseOp,
+      action: 'activate',
+      itemId: 'MLB8889990002',
+      confirmActivate: true,
+    }) as {
+      activation: { action: string; putExecuted: boolean; previousStatus: string; currentStatus: string };
+    };
+    expect(putItemCalls).toBe(1);
+    expect(act1.activation).toMatchObject({
+      action: 'ACTIVATED',
+      putExecuted: true,
+      previousStatus: 'paused',
+      currentStatus: 'active',
+    });
+
+    const act2 = await executeMeliListingOperatorAction(conn.db, store, {
+      ...baseOp,
+      action: 'activate',
+      itemId: 'MLB8889990002',
+      confirmActivate: true,
+    }) as {
+      activation: { action: string; putExecuted: boolean; previousStatus: string; currentStatus: string };
+    };
+    expect(putItemCalls).toBe(1);
+    expect(act2.activation).toMatchObject({
+      action: 'ALREADY_ACTIVE',
+      putExecuted: false,
+      previousStatus: 'active',
+      currentStatus: 'active',
+    });
+  });
 });
