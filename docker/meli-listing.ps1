@@ -1,5 +1,5 @@
 ﻿param(
-  [Parameter(Mandatory = $true)][ValidateSet('inspect-seller', 'predict-category', 'inspect-category', 'list-items', 'inspect-item', 'dry-run-publish', 'validate-publish', 'publish', 'bind-item', 'activate', 'pause')][string]$Action,
+  [Parameter(Mandatory = $true)][ValidateSet('inspect-seller', 'predict-category', 'inspect-category', 'list-items', 'inspect-item', 'inspect-order', 'dry-run-publish', 'validate-publish', 'publish', 'bind-item', 'activate', 'pause')][string]$Action,
   [Parameter(Mandatory = $true)][string]$WorkspaceId,
   [Parameter(Mandatory = $true)][string]$OwnerUserId,
   [Parameter(Mandatory = $true)][string]$ConnectionId,
@@ -7,6 +7,7 @@
   [string]$Query = '',
   [string]$CategoryId = '',
   [string]$ItemId = '',
+  [string]$OrderId = '',
   [string]$VariationId = '',
   [string]$Sku = 'SKU-MELI-TESTE-01',
   [string]$Title = 'Item de Teste - Por Favor, Não Ofertar',
@@ -43,6 +44,8 @@ if ($PictureUrl -and $UseAppTestPicture) { throw 'Specify either -PictureUrl or 
 if ($ConfirmActivate -and $ConfirmPause) { throw 'Specify either -ConfirmActivate or -ConfirmPause, not both.' }
 if ($Action -eq 'activate' -and ![string]$ItemId.Trim()) { throw 'Specify -ItemId when using -Action activate.' }
 if ($Action -eq 'activate' -and !$ConfirmActivate) { throw 'Specify -ConfirmActivate when using -Action activate.' }
+if ($Action -eq 'inspect-order' -and ![string]$OrderId.Trim()) { throw 'Specify -OrderId when using -Action inspect-order.' }
+if ($Action -eq 'inspect-order' -and $OrderId.Trim() -notmatch '^[1-9][0-9]*$') { throw 'Specify a valid numeric -OrderId when using -Action inspect-order.' }
 
 function Resolve-NormalizedAttributesJson([string]$RawJson, [string]$FilePath) {
   $candidate = $RawJson
@@ -91,6 +94,7 @@ $scriptArgs = @(
 if ($Query) { $scriptArgs += @('--query', $Query) }
 if ($CategoryId) { $scriptArgs += @('--category', $CategoryId) }
 if ($ItemId) { $scriptArgs += @('--item-id', $ItemId) }
+if ($OrderId) { $scriptArgs += @('--order-id', $OrderId) }
 if ($VariationId) { $scriptArgs += @('--variation-id', $VariationId) }
 if ($Sku) { $scriptArgs += @('--sku', $Sku) }
 if ($Title) { $scriptArgs += @('--title', $Title) }

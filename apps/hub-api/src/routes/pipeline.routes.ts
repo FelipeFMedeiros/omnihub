@@ -13,7 +13,24 @@ import { requireOperator } from '../plugins/auth';
 const pagination = t.Object({ limit: t.Optional(t.Integer({ minimum: 1, maximum: 100 })), offset: t.Optional(t.Integer({ minimum: 0, maximum: 2147483647 })) });
 const nullableString = t.Nullable(t.String());
 const listSchema = (item: ReturnType<typeof t.Object>) => t.Object({ data: t.Array(item), limit: t.Number(), offset: t.Number() });
-const jobSchema = t.Object({ connectionId: t.String(), id: t.String(), orderId: nullableString, source: t.String(), transportMode: t.String(), externalOrderId: t.String(), state: t.String(), outcome: nullableString, errorCode: nullableString, receiptCount: t.Number(), createdAt: t.String(), finishedAt: nullableString });
+const jobDiagnosticCauseSchema = t.Object({
+  department: t.Optional(t.String()),
+  causeId: t.Optional(t.Number()),
+  type: t.Union([t.Literal('error'), t.Literal('warning'), t.Literal('unknown')]),
+  code: t.String(),
+  references: t.Array(t.String()),
+  message: t.Optional(t.String()),
+});
+const jobDiagnosticsSchema = t.Object({
+  httpStatus: t.Number(),
+  logicalEndpoint: t.Optional(t.String()),
+  externalError: t.Optional(t.String()),
+  externalCode: t.Optional(t.String()),
+  blockedBy: t.Optional(t.String()),
+  externalMessage: t.Optional(t.String()),
+  causes: t.Array(jobDiagnosticCauseSchema),
+});
+const jobSchema = t.Object({ connectionId: t.String(), id: t.String(), orderId: nullableString, source: t.String(), transportMode: t.String(), externalOrderId: t.String(), state: t.String(), outcome: nullableString, errorCode: nullableString, diagnostics: t.Nullable(jobDiagnosticsSchema), receiptCount: t.Number(), createdAt: t.String(), finishedAt: nullableString });
 const mappingBody = t.Object({ connectionId: t.String({ format: 'uuid' }), productId: t.String({ format: 'uuid' }), marketplace: t.Literal('MERCADO_LIVRE'), externalItemId: t.String({ minLength: 1, maxLength: 150 }), externalVariantId: t.Optional(t.String({ maxLength: 100 })), syncEnabled: t.Union([t.Literal('Y'),t.Literal('N')]) });
 const stockMovementBody = t.Object({movementId:t.String({format:'uuid'}),sku:t.String({minLength:1,maxLength:100}),quantity:t.Integer({minimum:1,maximum:2147483647})});
 export function requireAdmin(request: Request, token: string) {
@@ -96,7 +113,7 @@ export function pipelineRoutes(db: Database, runtime: PipelineRuntime, scope: (r
     .get('/api/v1/dashboard/processings', ({ request, query }) => { return ops(request).jobs(query.limit ?? 50, query.offset ?? 0); }, { query: pagination, response: { 200: listSchema(jobSchema) }, detail: { tags: ['Dashboard'], security: [{ sessionCookie: [] }, { bearerAuth: [], workspaceTarget: [] }] } })
     .post('/api/v1/dashboard/processings/:id/retry', ({ request,params }) => { return ops(request).retry(params.id); }, { params:t.Object({id:t.String({format:'uuid'})}),response:{200:t.Object({processingId:t.String(),retryOf:t.String()})},detail:{tags:['Dashboard'],security:[{sessionCookie:[],csrfHeader:[],turnstileHeader:[]},{bearerAuth:[],workspaceTarget:[]}]} })
     .get('/api/v1/dashboard/processings/:id', ({ request, params }) => { return ops(request).trace(params.id); }, {
-      params: t.Object({ id: t.String({ format: 'uuid' }) }), response: { 200: t.Object({ processingId: t.String(), connectionId: t.String(), orderId: nullableString, source: t.String(), transportMode: t.String(), state: t.String(), outcome: nullableString, errorCode: nullableString, createdAt: t.String(), finishedAt: nullableString,
+      params: t.Object({ id: t.String({ format: 'uuid' }) }), response: { 200: t.Object({ processingId: t.String(), connectionId: t.String(), orderId: nullableString, source: t.String(), transportMode: t.String(), state: t.String(), outcome: nullableString, errorCode: nullableString, diagnostics: t.Nullable(jobDiagnosticsSchema), createdAt: t.String(), finishedAt: nullableString,
         snapshots: t.Object({ raw: t.Unknown(), canonical: t.Unknown(), erp: t.Unknown() }), timingsMs: t.Nullable(t.Record(t.String(), t.Number())), dispatchState: t.String(), reservationState: t.String(),
         transformations: t.Array(t.Object({ id: t.String(), label: t.String(), description: t.String(), paths: t.Object({ raw: t.Array(t.String()), canonical: t.Array(t.String()), erp: t.Array(t.String()) }) })), redacted: t.Boolean(), timingScope: t.String(),
         attempts: t.Array(t.Object({ ordinal: t.Number(), httpStatus: t.Nullable(t.Number()), outcome: t.String(), durationMs: t.Nullable(t.Number()), startedAt: t.String(), finishedAt: nullableString })) }) }, detail: { tags: ['Dashboard'], security: [{ sessionCookie: [] }, { bearerAuth: [], workspaceTarget: [] }] },

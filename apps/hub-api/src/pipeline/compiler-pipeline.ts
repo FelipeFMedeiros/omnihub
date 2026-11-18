@@ -56,8 +56,16 @@ export class CompilerPipeline {
       const heartbeat = setInterval(() => { void this.db.update(pipelineJobs).set({ leaseUntil: new Date(Date.now() + 120000) }).where(ownedJob).catch(() => {}); }, 30000);
       const times: Record<string, number> = {}; const begin = performance.now();
       let outcome: 'CREATED' | 'DUPLICATE' | 'CANCELLED' | 'REJECTED' = 'REJECTED';
+      let loadedRaw: unknown;
       try {
-        let start = performance.now(); const input = await this.gateway.loadOrder(job.externalOrderId); times.fetchMs = performance.now() - start;
+        let start = performance.now();
+        let input: Awaited<ReturnType<SpokeGateway['loadOrder']>>;
+        try {
+          input = await this.gateway.loadOrder(job.externalOrderId);
+          loadedRaw = input.raw;
+        } finally {
+          times.fetchMs = performance.now() - start;
+        }
         await this.db.update(pipelineJobs).set({ rawSnapshot: jsonValue(input.raw) }).where(ownedJob);
         const ingestion = new OrderIngestionService(this.db, this.context);
         let result: IngestionResult;
@@ -73,7 +81,13 @@ export class CompilerPipeline {
           const mappings = rawMappings.filter(m => {
             try { validateSpokeMapping(job.source, m, this.transportMode); return true; } catch { return false; }
           });
-          start = performance.now(); const parsed = input.parse({ canonicalOrderId: Bun.randomUUIDv7(), mappings }); times.parseMs = performance.now() - start;
+          start = performance.now();
+          let parsed: ReturnType<typeof input.parse>;
+          try {
+            parsed = input.parse({ canonicalOrderId: Bun.randomUUIDv7(), mappings });
+          } finally {
+            times.parseMs = performance.now() - start;
+          }
           if (parsed.status !== 'PAID') throw new HubError(422,'ORDER_NOT_READY','O primeiro pipeline aceita vendas com pagamento confirmado.');
           start = performance.now(); if (!isCanonicalOrder(parsed)) throw new HubError(422, 'IR_SEMANTIC_VALIDATION_ERROR', 'IR inválida.'); times.validationMs = performance.now() - start;
           start=performance.now();result=await ingestion.ingest(parsed,jsonValue(input.raw));times.reserveMs=performance.now()-start;
@@ -98,7 +112,26 @@ export class CompilerPipeline {
         await this.db.update(pipelineJobs).set({ state: 'SUCCEEDED', outcome, timings: times, finishedAt: new Date(), leaseUntil: null, errorCode: null }).where(ownedJob);
       } catch (error) {
         times.totalMs = performance.now() - begin;
-        await this.db.update(pipelineJobs).set({ state: 'FAILED', outcome, errorCode: safeCode(error), timings: times, finishedAt: new Date(), leaseUntil: null }).where(ownedJob);
+        let failedRawSnapshot: JsonValue | undefined;
+        if (error instanceof AdapterError && (error.diagnostics || error.partialRaw || loadedRaw !== undefined)) {
+          const baseObj =
+            loadedRaw && typeof loadedRaw === 'object'
+              ? { ...(loadedRaw as Record<string, unknown>) }
+              : error.partialRaw && typeof error.partialRaw === 'object'
+                ? { ...(error.partialRaw as Record<string, unknown>) }
+                : {};
+          if (error.diagnostics) baseObj.diagnostics = error.diagnostics;
+          failedRawSnapshot = jsonValue(baseObj);
+        }
+        await this.db.update(pipelineJobs).set({
+          state: 'FAILED',
+          outcome,
+          errorCode: safeCode(error),
+          timings: times,
+          finishedAt: new Date(),
+          leaseUntil: null,
+          ...(failedRawSnapshot !== undefined ? { rawSnapshot: failedRawSnapshot } : {}),
+        }).where(ownedJob);
       } finally { clearInterval(heartbeat); }
       return true;
     } finally { this.busy = false; }

@@ -6,8 +6,11 @@ import {
   classifyMeliValidationResponse,
   createMeliAuthorization,
   evaluateMeliPublishReadiness,
+  extractPersistedJobDiagnostics,
+  inspectRawSnapshot,
   MeliClient,
   parseImageDimensions,
+  sanitizeMeliDiagnosticText,
   validateMeliCallback,
   validateRedirectUri,
   verifyTestPictureAsset,
@@ -16,6 +19,8 @@ import {
   type MeliTokens,
 } from '../src';
 import enriched from './fixtures/meli-order-enriched.json';
+import legacy from './fixtures/meli-order-legacy.json';
+import noShipping403 from './fixtures/meli-order-no-shipping-403.json';
 
 const now = 1_800_000_000_000;
 const identity = { id: 900000001, site_id: 'MLB', tags: ['test_user'] };
@@ -1065,5 +1070,203 @@ describe('cliente de leitura com transporte simulado', () => {
     expect(idempotent.action).toBe('ALREADY_ACTIVE');
     expect(idempotent.putExecuted).toBe(false);
     expect(idempotent.currentStatus).toBe('active');
+  });
+
+  test('TASK-018: loadOrderInput falha honestamente com MELI_HTTP_ERROR (403) em billing_info, sem bypass mesmo com campos presentes, e preserva partialRaw + diagnostics sanitizados', async () => {
+    const clientNoShip403 = new MeliClient({
+      ...defaults,
+      transport: async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === `/orders/${noShipping403.order.id}`) return json(noShipping403.order);
+        if (url.pathname === `/orders/billing-info/MLB/${noShipping403.order.buyer.billing_info.id}`) {
+          return json(noShipping403.billingInfoForbidden.body, 403);
+        }
+        return json({}, 404);
+      },
+    });
+
+    const err = await rejected(clientNoShip403.loadOrderInput(String(noShipping403.order.id)), 'MELI_HTTP_ERROR');
+    expect(err.status).toBe(403);
+    expect(err.diagnostics?.httpStatus).toBe(403);
+    expect(err.diagnostics?.logicalEndpoint).toBe('/orders/billing-info/MLB/:id');
+    expect(err.diagnostics?.externalCode).toBe('PA_UNAUTHORIZED_RESULT_FROM_POLICIES');
+    expect(err.diagnostics?.blockedBy).toBe('PolicyAgent');
+    expect(err.diagnostics?.externalMessage).toBe('Acesso negado pela política do Mercado Livre (403).');
+    expect(err.diagnostics?.causes.map(c => c.code)).toEqual([
+      'billing_info.http_403_forbidden',
+      'shipping.no_shipping_address_in_order',
+      'customer.document_number_missing',
+      'customer.email_missing',
+    ]);
+    expect((err.partialRaw as { order?: { id: unknown } })?.order?.id).toBe(noShipping403.order.id);
+
+    const masked = inspectRawSnapshot('MERCADO_LIVRE', {
+      ...(err.partialRaw as Record<string, unknown>),
+      diagnostics: err.diagnostics,
+    }) as { order: { id: unknown; buyer: { redacted: boolean }; seller: { redacted: boolean }; shipping: { redacted: boolean } }; diagnostics: { httpStatus: number; externalCode: string } };
+    expect(masked.order.id).toBe(noShipping403.order.id);
+    expect(masked.order.buyer).toEqual({ redacted: true });
+    expect(masked.order.seller).toEqual({ redacted: true });
+    expect(masked.order.shipping).toEqual({ redacted: true });
+    expect(masked.diagnostics.httpStatus).toBe(403);
+    expect(masked.diagnostics.externalCode).toBe('PA_UNAUTHORIZED_RESULT_FROM_POLICIES');
+
+    // Anti-bypass: mesmo que /orders/:id + /shipments/:id já contenham TODOS os campos da IR,
+    // 403 em /orders/billing-info/MLB/:id DEVE continuar falhando honestamente com MELI_HTTP_ERROR (403)!
+    const fullOrderWithBillingRef = {
+      ...legacy,
+      id: '2000000000000099',
+      buyer: {
+        ...legacy.buyer,
+        billing_info: { ...legacy.buyer.billing_info, id: '700000099' },
+      },
+      shipping: { id: '800000001', receiver_address: legacy.shipping.receiver_address },
+    };
+    const clientAllFieldsBut403 = new MeliClient({
+      ...defaults,
+      transport: async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/orders/2000000000000099') return json(fullOrderWithBillingRef);
+        if (url.pathname === '/shipments/800000001') return json(enriched.shipment);
+        if (url.pathname === '/orders/billing-info/MLB/700000099') return json(noShipping403.billingInfoForbidden.body, 403);
+        return json({}, 404);
+      },
+    });
+    const antiBypassErr = await rejected(clientAllFieldsBut403.loadOrderInput('2000000000000099'), 'MELI_HTTP_ERROR');
+    expect(antiBypassErr.status).toBe(403);
+    expect(antiBypassErr.diagnostics?.logicalEndpoint).toBe('/orders/billing-info/MLB/:id');
+    expect(antiBypassErr.diagnostics?.externalCode).toBe('PA_UNAUTHORIZED_RESULT_FROM_POLICIES');
+    expect(antiBypassErr.diagnostics?.causes.map(c => c.code)).toEqual(['billing_info.http_403_forbidden']);
+
+    // Erro de recurso pertencente a outro vendedor NÃO grava partialRaw
+    const foreignOrderClient = new MeliClient({
+      ...defaults,
+      transport: async () => json({ ...noShipping403.order, seller: { id: 900000999 } }),
+    });
+    const foreignErr = await rejected(foreignOrderClient.loadOrderInput(String(noShipping403.order.id)), 'ADAPTER_RESOURCE_MISMATCH');
+    expect(foreignErr.partialRaw).toBeUndefined();
+  });
+
+  test('TASK-018: inspectOrderResources diagnostica /orders, /billing-info 403, /shipments skip, escopos urn:ml:*/read-only, propaga 401 e bloqueia sintéticos/outro vendedor', async () => {
+    let billingMode: '403' | '200' | '401' = '403';
+    const client = new MeliClient({
+      ...defaults,
+      transport: async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/oauth/token') return json(grant);
+        if (url.pathname === '/users/me') return json(identity);
+        if (url.pathname === `/orders/${noShipping403.order.id}`) return json(noShipping403.order);
+        if (url.pathname === '/orders/2000000000000088') {
+          return json({ ...noShipping403.order, id: '2000000000000088', seller: { id: 900000999 } });
+        }
+        if (url.pathname === `/orders/billing-info/MLB/${noShipping403.order.buyer.billing_info.id}`) {
+          if (billingMode === '401') return json({ error: 'unauthorized' }, 401);
+          if (billingMode === '403') return json(noShipping403.billingInfoForbidden.body, 403);
+          return json(noShipping403.billingInfoAuthorized);
+        }
+        if (url.pathname === `/users/${identity.id}/applications/${defaults.clientId}`) {
+          return json({
+            user_id: identity.id,
+            app_id: Number(defaults.clientId),
+            scopes: [
+              'read',
+              'write',
+              'offline_access',
+              'urn:ml:mktp:orders-shipments:/read-only',
+              'urn:ml:mktp:publish-sync:/read-write',
+              'https://evil.example/leak?token=APP_USR-123',
+            ],
+          });
+        }
+        return json({}, 404);
+      },
+    });
+
+    await rejected(client.inspectOrderResources('2000000000000001'), 'ADAPTER_INVALID_PAYLOAD');
+    await rejected(client.inspectOrderResources('2000000000000088'), 'ADAPTER_RESOURCE_MISMATCH');
+
+    const insp403 = await client.inspectOrderResources(String(noShipping403.order.id));
+    expect(insp403.orderProbe).toMatchObject({ logicalEndpoint: '/orders/:id', httpStatus: 200, ok: true });
+    expect(insp403.shipmentProbe).toMatchObject({ logicalEndpoint: '/shipments/:id', called: false, skipReason: 'NO_SHIPPING_ID_IN_ORDER' });
+    expect(insp403.billingInfoProbe).toMatchObject({
+      logicalEndpoint: '/orders/billing-info/MLB/:id',
+      called: true,
+      httpStatus: 403,
+      ok: false,
+      diagnostics: {
+        httpStatus: 403,
+        externalCode: 'PA_UNAUTHORIZED_RESULT_FROM_POLICIES',
+        blockedBy: 'PolicyAgent',
+      },
+    });
+    expect(insp403.applicationScopes).toEqual([
+      'read',
+      'write',
+      'offline_access',
+      'urn:ml:mktp:orders-shipments:/read-only',
+      'urn:ml:mktp:publish-sync:/read-write',
+    ]);
+    expect(insp403.irReadiness.readyForDirectCanonicalIr).toBe(false);
+    expect(insp403.irReadiness.missingCanonicalFields).toEqual([
+      'shippingAddress',
+      'customer.documentNumber',
+      'customer.email',
+    ]);
+    expect(insp403.irReadiness.blockingReasons).toEqual([
+      'shipping.id_null_no_shipping',
+      'billing_info.http_403_PA_UNAUTHORIZED_RESULT_FROM_POLICIES',
+      'buyer.email_omitted_by_orders_api',
+    ]);
+
+    billingMode = '200';
+    const insp200 = await client.inspectOrderResources(String(noShipping403.order.id));
+    expect(insp200.billingInfoProbe.ok).toBe(true);
+    expect(insp200.irReadiness.missingCanonicalFields).toEqual(['shippingAddress', 'customer.email']);
+    expect(JSON.stringify(insp200)).not.toContain('123.456.789-01');
+    expect(JSON.stringify(insp200)).not.toContain('12345678901');
+
+    // 401 deve propagar (não ser engolido como probe) para o custódio invalidar token revogado
+    billingMode = '401';
+    const err401 = await rejected(client.inspectOrderResources(String(noShipping403.order.id)), 'MELI_HTTP_ERROR');
+    expect(err401.status).toBe(401);
+  });
+
+  test('TASK-018: sanitização de diagnósticos remove tokens, URLs, emails, CPF/CNPJ, CEP e caminhos numéricos concretos', () => {
+    const dirty = 'Erro em https://api.mercadolibre.com/orders/2000000000000999?access_token=APP_USR-999-secret para CPF 123.456.789-01 CNPJ 12.345.678/0001-90 CEP 01001-000 e buyer@teste.com';
+    const clean = sanitizeMeliDiagnosticText(dirty);
+    expect(clean).not.toContain('2000000000000999');
+    expect(clean).not.toContain('APP_USR-999-secret');
+    expect(clean).not.toContain('123.456.789-01');
+    expect(clean).not.toContain('12.345.678/0001-90');
+    expect(clean).not.toContain('01001-000');
+    expect(clean).not.toContain('buyer@teste.com');
+
+    const persisted = extractPersistedJobDiagnostics({
+      diagnostics: {
+        httpStatus: 403,
+        logicalEndpoint: '/orders/billing-info/MLB/:id',
+        externalCode: 'PA_UNAUTHORIZED_RESULT_FROM_POLICIES',
+        blockedBy: 'PolicyAgent',
+        externalMessage: 'Bearer TG-secret-xyz',
+        causes: [
+          {
+            department: 'billing-info',
+            type: 'error',
+            code: 'billing_info.http_403_forbidden',
+            references: ['/orders/billing-info/MLB/:id', '/orders/2000000000000999', 'https://evil.invalid//path', 'APP_USR-leak'],
+            message: 'Falha para 12345678901 CEP 59600000 email@example.com',
+          },
+        ],
+      },
+    });
+    expect(persisted?.logicalEndpoint).toBe('/orders/billing-info/MLB/:id');
+    expect(persisted?.causes[0]?.references).toEqual(['/orders/billing-info/MLB/:id']);
+    const serialized = JSON.stringify(persisted);
+    expect(serialized).not.toContain('TG-secret');
+    expect(serialized).not.toContain('APP_USR');
+    expect(serialized).not.toContain('2000000000000999');
+    expect(serialized).not.toContain('12345678901');
+    expect(serialized).not.toContain('59600000');
+    expect(serialized).not.toContain('email@example.com');
   });
 });

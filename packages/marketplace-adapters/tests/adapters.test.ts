@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { isCanonicalOrder } from '@omnihub/canonical-ir';
 import legacy from './fixtures/meli-order-legacy.json';
 import enriched from './fixtures/meli-order-enriched.json';
+import noShipping403 from './fixtures/meli-order-no-shipping-403.json';
 import { AdapterError, externalId, parseMeliOrderNotification, parseMeliOrderToCanonical, type AdapterErrorCode, type MeliParseContext } from '../src';
 
 const context: MeliParseContext = {
@@ -77,6 +78,58 @@ describe('parser Mercado Livre puro', () => {
     rejects(() => parseMeliOrderToCanonical({ order: { ...legacy, buyer: { ...legacy.buyer, email: '***' } } }, context), 'ADAPTER_ENRICHMENT_REQUIRED');
     rejects(() => parseMeliOrderToCanonical({ order: { ...legacy, shipping: null } }, context), 'ADAPTER_ENRICHMENT_REQUIRED');
     rejects(() => parseMeliOrderToCanonical({ order: { ...legacy, buyer: { ...legacy.buyer, billing_info: null } } }, context), 'ADAPTER_ENRICHMENT_REQUIRED');
+  });
+  test('TASK-018: pedido real not_specified (no_shipping + email omitido) falha fechado com diagnóstico e não aceita endereço via buyerProfile', () => {
+    let err: AdapterError | undefined;
+    try {
+      parseMeliOrderToCanonical(
+        {
+          order: noShipping403.order,
+          billingInfo: noShipping403.billingInfoAuthorized,
+          buyerProfile: {
+            id: 900000002,
+            email: 'comprador@example.invalid',
+            shipping_address: legacy.shipping.receiver_address,
+          },
+        },
+        context,
+      );
+    } catch (e) {
+      err = e as AdapterError;
+    }
+    expect(err).toBeInstanceOf(AdapterError);
+    expect(err!.code).toBe('ADAPTER_ENRICHMENT_REQUIRED');
+    expect(err!.status).toBe(422);
+    expect(err!.diagnostics?.logicalEndpoint).toBe('/orders/:id');
+    expect(err!.diagnostics?.causes.map(c => c.code)).toContain('shipping.no_shipping_address_in_order');
+    expect(err!.diagnostics?.causes.map(c => c.code)).not.toContain('customer.document_number_missing');
+
+    // Quando billing_info tem identification null (em processamento) e não há shipment, lista exatamente os campos ausentes.
+    let errNullBilling: AdapterError | undefined;
+    try {
+      parseMeliOrderToCanonical(
+        {
+          order: noShipping403.order,
+          billingInfo: {
+            ...noShipping403.billingInfoAuthorized,
+            buyer: {
+              ...noShipping403.billingInfoAuthorized.buyer,
+              billing_info: { name: 'Comprador', last_name: 'Teste', identification: null },
+            },
+          },
+        },
+        context,
+      );
+    } catch (e) {
+      errNullBilling = e as AdapterError;
+    }
+    expect(errNullBilling).toBeInstanceOf(AdapterError);
+    expect(errNullBilling!.code).toBe('ADAPTER_ENRICHMENT_REQUIRED');
+    expect(errNullBilling!.diagnostics?.causes.map(c => c.code)).toEqual([
+      'shipping.no_shipping_address_in_order',
+      'customer.document_number_missing',
+      'customer.email_missing',
+    ]);
   });
   test('rejeita recursos de outro vendedor, comprador, entrega ou faturamento', () => {
     rejects(() => parseMeliOrderToCanonical({ order: legacy }, { ...context, expectedSellerId: '900000003' }), 'ADAPTER_RESOURCE_MISMATCH');
