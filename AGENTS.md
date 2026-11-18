@@ -3,14 +3,14 @@ project: ominihub
 type: agent-guide
 status: active
 created_at: "2026-10-27"
-updated_at: "2026-11-12"
+updated_at: "2026-11-18"
 ---
 
 # Orientações para agentes — Omnihub
 
 ## Projeto e fontes de verdade
 
-Hub de integração omnichannel estruturado no padrão Hub-and-Spoke com Representação Intermediária (IR) inspirada em compiladores. O sistema recebe notificações de marketplaces (Mercado Livre, Shopee e Amazon), normaliza para o modelo canônico, reserva estoque atomicamente contra overselling, despacha para o Mock ERP e projeta demanda via ARIMA.
+Hub de integração omnichannel estruturado no padrão Hub-and-Spoke com Representação Intermediária (IR) inspirada em compiladores. O sistema recebe notificações de marketplaces (Mercado Livre, Shopee e Amazon), normaliza para o modelo canônico, reserva estoque atomicamente contra overselling, despacha para o Mock ERP. A TASK-007/ARIMA foi cancelada pelo autor em 18/11/2026 e não integra a entrega da PoC.
 
 - Repositório: `C:/Users/Felipe/Documents/Codes/Repositories/omnihub`.
 - Cofre Obsidian: `C:/vault-agents/projects/ominihub/`.
@@ -41,7 +41,7 @@ k6 run tests/stress/overselling-k6.js
 As aplicações de desenvolvimento usam as portas 3000 (`hub-api`), 5173 (`web-dashboard`) e 3002 (`mock-erp`). Inicie cada servidor separado ou via `bun run dev:all`. Configure os `.env` a partir dos exemplos sem sobrescrever arquivos existentes.
 
 - Banco e Drizzle Studio: `bun run db:generate`, `bun run db:migrate`, `bun run db:seed`, `bun run db:studio`.
-- Previsão ARIMA via CLI: `python apps/ai-service/forecast.py "[{\"date\":\"2026-10-20\",\"quantity\":15}]"`.
+- ARIMA: TASK-007 cancelada por prazo; não implementar nem exigir Python, previsão ou endpoint analítico para esta entrega.
 - Não existe script de lint na raiz. Não relate lint como executado quando apenas `typecheck` foi realizado.
 
 ## BACKEND, IR E ADAPTADORES
@@ -59,6 +59,14 @@ Bun 1.4+, TypeScript 5.9, Elysia 1.4, schemas `t`/TypeBox, Drizzle ORM 0.45 e Po
 - TASK-004: OAuth, webhook e worker compartilham o Hub na porta 3000. Use `bun run setup:local` e `bun run dev:mock`; `meli:authorize`/`meli:smoke` usam o Hub ativo, único escritor dos tokens do vendedor. `pipeline_jobs` distingue `LOCAL_FIXTURE` de `OFFICIAL_TEST_USER`; um worker não pode consumir o outro modo. Despacho ERP tem orçamento persistente de três tentativas. Faturamento reduz físico/reservado juntos e registra `FULFILLMENT` com delta disponível zero; não repetir `SALE`. IDs sintéticos do seed ficam desabilitados. Leituras administrativas usam token local até TASK-005; nunca incluir PII nos snapshots do navegador. Guia: `docs/integrations/task-004.md`.
 - Mock ERP (`apps/mock-erp`, porta 3002): emula latência ($250\text{ ms}$–$600\text{ ms}$) e $5\%$ de erro `503`. O `ErpDispatchService` deve aplicar retry com exponential backoff + jitter (até 3 tentativas) mantendo a reserva ativa.
 
+## GESTÃO CENTRALIZADA — ESTADO E PLANEJAMENTO (18/11/2026)
+
+- Spec normativa: `C:/vault-agents/projects/ominihub/specs/gestao-centralizada-catalogo-estoque-pedidos.md`. TASK-019 entrega cadastro/edição/arquivamento, linha de base e ajuste auditados, referência principal e política do físico pelo painel. TASK-020/021/022 seguem em todo para importação, publicação remota e pedidos consolidados.
+- Fluxo alvo do lojista: conectar → escolher referência principal → importar selecionados/todos ou cadastrar no Hub → vincular/publicar nos destinos escolhidos → gerir estoque e pedidos pelo painel.
+- Referência de importação e autoridade contínua de estoque são decisões distintas. Não somar saldos de anúncios, sobrescrever reservas, criar loops ou repetir baixa ao importar histórico.
+- Scripts da TASK-018 são ferramentas técnicas de ensaio; não exigir seu uso como UX final. ERP compatível permitido pelo servidor, sem URL/segredo arbitrário informado pelo navegador.
+- Mercado Livre oficial de teste primeiro, Mock ERP dedicado; Amazon sandbox e Shopee simulada mantêm limites/capacidades explícitos.
+
 ## FRONTEND
 
 React 19, Vite 7, Tailwind CSS 4 e Lucide Icons em `apps/web-dashboard`.
@@ -68,11 +76,11 @@ React 19, Vite 7, Tailwind CSS 4 e Lucide Icons em `apps/web-dashboard`.
 - Proteja autenticação e ações sensíveis de navegador com `TurnstileWidget.tsx` validado no backend via `siteverify` e sessão JWT HttpOnly.
 - Variáveis `VITE_*` são públicas no bundle; jamais exponha `CLOUDFLARE_TURNSTILE_SECRET_KEY`, `SHOPEE_PARTNER_KEY` ou `JWT_SECRET` no frontend.
 
-## IA E EXPERIMENTOS (ARIMA & K6)
+## ESCOPO ANALÍTICO E EXPERIMENTOS (K6)
 
-Microsserviço analítico em Python 3.12 (`apps/ai-service/forecast.py`) com `pandas` e `statsmodels`, e testes de carga em `tests/stress/`.
+Testes de carga em `tests/stress/`. O microsserviço Python/ARIMA da TASK-007 saiu do escopo por decisão explícita do autor; menções antigas são planejamento histórico.
 
-- O modelo $\text{ARIMA}(1, 1, 1)$ consome a série diária agregada de vendas (`reason = 'SALE'`) do `inventory_ledger` e projeta os próximos 7 dias. Trate séries históricas curtas retornando `503 ARIMA_INSUFFICIENT_HISTORY` sem interromper a API principal.
+- A base canônica pode ser discutida como insumo analítico futuro no TCC, sem afirmar modelo executado, precisão medida ou redução de rupturas.
 - O ensaio `tests/stress/overselling-k6.js` dispara 20 VUs simultâneos contra estoque inicial de 5 unidades (`safety_stock = 0`), devendo resultar exatamente em 5 respostas `201 Created`, 15 respostas `409 Conflict` e saldo final `0`.
 
 ## Qualidade, ambiente e entrega
@@ -83,3 +91,4 @@ Microsserviço analítico em Python 3.12 (`apps/ai-service/forecast.py`) com `pa
 - Para código alterado, execute `bun run typecheck` e `bun test` antes de concluir; valide migrations Drizzle quando alterar `schema.ts`.
 - Registre tarefa, arquivos alterados e resultados reais de verificação em `C:/vault-agents/projects/ominihub/logs/`. Informe claramente verificações não executadas.
 - Ciclo de vida de tarefas: ao iniciar uma tarefa, mova o arquivo de `tasks/todo/` para `tasks/in-progress/` e defina `status: "in-progress"`; ao concluir testes e logs, mova-o para `tasks/done/` com `status: "done"`.
+- Cancelamento explícito pelo autor é preservado em `tasks/cancelled/`, com `status: "cancelled"`, motivo e data; não marcar como concluído nem reativar sem nova decisão. TASK-007 está nessa condição.

@@ -50,7 +50,7 @@ confirmação pela sessão, credenciais criptografadas, simulação local e sele
 ERP permitido. A TASK-014 foi aprovada pelo QA independente com 279 testes,
 zero falhas/skips, tipagem e migrações verificadas em bancos isolados.
 O [dashboard conectado](apps/web-dashboard/README.md) oferece conta, Conexões,
-Visão geral, Estoque e Inspetor. ARIMA e os demais canais permanecem futuros.
+Visão geral, Estoque e Inspetor. ARIMA foi retirada da entrega por decisão do autor (TASK-007 cancelada em 18/11/2026); Amazon e Shopee seguem expansões planejadas.
 
 Pré-requisitos desta etapa: **Bun 1.4+**, **Docker** e **Docker Compose**.
 TypeScript fica na série **5.9**, Drizzle ORM na **0.45** e Drizzle Kit na **0.31**.
@@ -331,3 +331,9 @@ pelo fluxo oficial e o refresh é obtido no OAuth, não copiado do DevCenter/MCP
 Segredos de backend, como `JWT_SECRET`, `SHOPEE_PARTNER_KEY` e
 `CLOUDFLARE_TURNSTILE_SECRET_KEY`, nunca devem usar prefixo `VITE_`, pois esse
 prefixo torna a variável pública no bundle do futuro dashboard.
+
+## Gestão centralizada — estado em 18/11/2026
+
+O painel permite cadastrar, consultar, editar, arquivar e restaurar produtos, registrar linha de base e ajustes físicos auditados e controlar a sincronização dos vínculos. Em Conexões, o lojista escolhe a referência principal e a origem do físico (Hub ou ERP), com histórico e bloqueio da troca quando há trabalho pendente. A TASK-019 inclui controle de revisão e serialização de vínculos com arquivamento, rascunho e desativação de conexão.
+
+Importação de catálogo, publicação remota de produtos e lista consolidada de pedidos seguem planejadas nas TASK-020/021/022 do cofre. Referência principal de importação não implica sobrescrever estoque, reservas ou dados de outras lojas. Os scripts da TASK-018 são preparação técnica de testes. A TASK-007 (ARIMA) foi cancelada para esta entrega.
