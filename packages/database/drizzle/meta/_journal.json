@@ -78,6 +78,13 @@
       "when": 1794967383119,
       "tag": "0010_curved_mister_sinister",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1794974523728,
+      "tag": "0011_lazy_siren",
+      "breakpoints": true
     }
   ]
 }

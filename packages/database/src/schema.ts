@@ -64,6 +64,7 @@ export const erpDestinations = pgTable('erp_destinations', {
   state: varchar('state', { length: 20 }).$type<'ACTIVE' | 'DISABLED'>().notNull().default('DISABLED'),
   reconcileLeaseToken: uuid('reconcile_lease_token'),
   reconcileLeaseUntil: utc('reconcile_lease_until'),
+  reconcileEpoch: integer('reconcile_epoch').notNull().default(0),
   createdAt: utc('created_at').defaultNow().notNull(),
 }, table => [
   uniqueIndex('erp_destinations_scope_id').on(table.workspaceId, table.id),
@@ -71,6 +72,7 @@ export const erpDestinations = pgTable('erp_destinations', {
   check('erp_destinations_state', sql`${table.state} IN ('ACTIVE','DISABLED')`),
   check('erp_destinations_endpoint', sql`(${table.state} <> 'ACTIVE' OR ${table.endpointOrigin} IS NOT NULL) AND (${table.endpointOrigin} IS NULL OR ${table.endpointOrigin} ~ '^http://(127[.]0[.]0[.]1|[a-z][a-z0-9-]*):[0-9]{1,5}$')`),
   check('erp_destinations_reconcile_lease_pair', sql`(${table.reconcileLeaseToken} IS NULL) = (${table.reconcileLeaseUntil} IS NULL)`),
+  check('erp_destinations_reconcile_epoch_nonnegative', sql`${table.reconcileEpoch} >= 0`),
 ]);
 
 export const authSessions = pgTable('auth_sessions', {

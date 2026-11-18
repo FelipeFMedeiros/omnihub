@@ -1,0 +1,2 @@
+ALTER TABLE "erp_destinations" ADD COLUMN "reconcile_epoch" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+ALTER TABLE "erp_destinations" ADD CONSTRAINT "erp_destinations_reconcile_epoch_nonnegative" CHECK ("erp_destinations"."reconcile_epoch" >= 0);

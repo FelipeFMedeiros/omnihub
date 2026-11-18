@@ -12,7 +12,7 @@ import {
   type Database,
 } from '@omnihub/database';
 import { decodeLegacyErpOrder, hashLegacyErpOrder } from '@omnihub/marketplace-adapters';
-import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import { approvedErpOrigin } from '../config/erp-target';
 import { validateTargetBindings, type ErpTargetBinding } from '../config/runtime';
 import { HubError } from '../errors';
@@ -432,10 +432,17 @@ export interface ErpReconciliationAdjustment {
   readonly balance: number;
 }
 
+export interface ErpReconciliationFencing {
+  readonly token: string;
+  readonly epoch: number;
+  readonly expiresAt: string;
+}
+
 export interface ErpReconciliationPayload {
   readonly warehouse: Readonly<Record<string, number>>;
   readonly receipts: readonly ErpReconciliationReceipt[];
   readonly adjustments: readonly ErpReconciliationAdjustment[];
+  readonly fencing?: ErpReconciliationFencing;
 }
 
 export interface WorkspaceReconcileActivity {
@@ -687,16 +694,40 @@ export async function executeFencedErpReconciliation<T>(
       );
     }
 
-    await tx.update(erpDestinations).set({
+    const [updatedLease] = await tx.update(erpDestinations).set({
       reconcileLeaseToken: leaseToken,
       reconcileLeaseUntil: sql`now() + (${leaseTtlMs} * interval '1 millisecond')`,
-    }).where(and(eq(erpDestinations.workspaceId, workspaceId), eq(erpDestinations.id, erpDestinationId)));
+      reconcileEpoch: sql`${erpDestinations.reconcileEpoch} + 1`,
+    }).where(and(eq(erpDestinations.workspaceId, workspaceId), eq(erpDestinations.id, erpDestinationId))).returning({
+      reconcileLeaseUntil: erpDestinations.reconcileLeaseUntil,
+      reconcileEpoch: erpDestinations.reconcileEpoch,
+    });
+    if (!updatedLease?.reconcileLeaseUntil) throw new Error('Falha ao gravar lease de reconciliação.');
 
-    return snapshot.payload;
+    return {
+      ...snapshot.payload,
+      fencing: {
+        token: leaseToken,
+        epoch: updatedLease.reconcileEpoch,
+        expiresAt: updatedLease.reconcileLeaseUntil.toISOString(),
+      },
+    };
   });
 
   try {
     const result = await applyRemoteReconcile(payload);
+    const [released] = await db.update(erpDestinations).set({
+      reconcileLeaseToken: null,
+      reconcileLeaseUntil: null,
+    }).where(and(
+      eq(erpDestinations.workspaceId, workspaceId),
+      eq(erpDestinations.id, erpDestinationId),
+      eq(erpDestinations.reconcileLeaseToken, leaseToken),
+      gt(erpDestinations.reconcileLeaseUntil, sql`now()`),
+    )).returning({ id: erpDestinations.id });
+    if (!released) {
+      throw new HubError(409, 'ERP_RECONCILIATION_LEASE_EXPIRED', 'Lease de reconciliação expirou antes da conclusão.');
+    }
     return { payload, result };
   } finally {
     await db.update(erpDestinations).set({

@@ -798,12 +798,114 @@ describe.skipIf(!testDatabaseUrl)('TASK-018 — Regressões QA (BUG-1A, BUG-1B, 
     }
   });
 
-  test('Migration 0009 -> 0010 preserva registros existentes em erp_destinations e valida check constraint do par de lease', async () => {
-    const tempDbName = `omnihub_mig0010_verify_${crypto.randomUUID().replaceAll('-', '').slice(0, 10)}`;
+  test('BUG-1A (Expiração de lease / timeout / atraso HTTP): recusa snapshot obsoleto no Mock ERP e no Hub sem limpar lease de outro reconciliador', async () => {
+    const prevAllowed = process.env.ERP_ALLOWED_ORIGINS;
+    const biz = await seedProvisionedBusiness('leaseexp', '920000501');
+    process.env.ERP_ALLOWED_ORIGINS = biz.endpointOrigin;
+
+    try {
+      // Simula divergência inicial in-memory (Mock ERP reiniciou com 99, Hub tem 5).
+      const driftyErp = createMockErp({
+        adminToken: biz.adminToken,
+        webhookSecret: biz.webhookSecret,
+        hubWebhookUrl: `http://localhost/api/webhooks/erp-stock/${biz.erpDestinationId}`,
+        warehouse: new Map([[biz.sku, 99]]),
+        chaos: { minMs: 0, maxMs: 0, failureRate: 0 },
+        sleep: async () => {},
+      });
+
+      // Cenário 1: Reconciliador A adquire lease com TTL=1000ms, fica retido >1150ms, Reconciliador B assume (epoch 2),
+      // e então A tenta aplicar snapshot atrasado -> Mock ERP recusa (409 ERP_RECONCILIATION_LEASE_EXPIRED) e finally de A NÃO limpa lease de B!
+      let aEntered!: () => void;
+      let releaseA!: () => void;
+      const aEnteredPromise = new Promise<void>(resolve => { aEntered = resolve; });
+      const aGate = new Promise<void>(resolve => { releaseA = resolve; });
+
+      let bEntered!: () => void;
+      let releaseB!: () => void;
+      const bEnteredPromise = new Promise<void>(resolve => { bEntered = resolve; });
+      const bGate = new Promise<void>(resolve => { releaseB = resolve; });
+
+      const recAPromise = executeFencedErpReconciliation(conn.db, biz.workspaceId, biz.erpDestinationId, async (payload) => {
+        expect(payload.fencing?.epoch).toBe(1);
+        aEntered();
+        await aGate;
+        return remoteReconcileOnMock(driftyErp, biz.adminToken, payload);
+      }, { leaseTtlMs: 1000 });
+
+      await aEnteredPromise;
+      await Bun.sleep(1150); // Lease de A expirou!
+
+      const recBPromise = executeFencedErpReconciliation(conn.db, biz.workspaceId, biz.erpDestinationId, async (payload) => {
+        expect(payload.fencing?.epoch).toBe(2);
+        bEntered();
+        await bGate;
+        return remoteReconcileOnMock(driftyErp, biz.adminToken, payload);
+      }, { leaseTtlMs: 10_000 });
+
+      await bEnteredPromise;
+      const [destDuringB] = await conn.db.select().from(erpDestinations).where(eq(erpDestinations.id, biz.erpDestinationId));
+      const tokenB = destDuringB!.reconcileLeaseToken;
+      expect(tokenB).not.toBeNull();
+      expect(destDuringB!.reconcileEpoch).toBe(2);
+
+      // Libera A atrasado -> deve falhar com 409 ERP_RECONCILIATION_LEASE_EXPIRED sem alterar Mock ERP (ainda 99) nem limpar o lease de B!
+      releaseA();
+      await expect(recAPromise).rejects.toMatchObject({ status: 409, code: 'ERP_RECONCILIATION_LEASE_EXPIRED' });
+
+      const invAfterLateA = await (await driftyErp.handle(new Request('http://localhost/api/v1/erp/inventory', {
+        headers: { authorization: `Bearer ${biz.adminToken}` },
+      }))).json() as { warehouse: Record<string, number> };
+      expect(invAfterLateA.warehouse[biz.sku]).toBe(99);
+
+      const [destAfterLateA] = await conn.db.select().from(erpDestinations).where(eq(erpDestinations.id, biz.erpDestinationId));
+      expect(destAfterLateA!.reconcileLeaseToken).toBe(tokenB);
+
+      // Libera B -> conclui com sucesso (200 RECONCILIADO, warehouse = 5) e limpa seu próprio lease.
+      releaseB();
+      const recBRes = await recBPromise;
+      expect(recBRes.result.status).toBe('RECONCILIADO');
+      expect(recBRes.result.warehouse?.[biz.sku]).toBe(5);
+      const [destAfterB] = await conn.db.select().from(erpDestinations).where(eq(erpDestinations.id, biz.erpDestinationId));
+      expect(destAfterB!.reconcileLeaseToken).toBeNull();
+
+      // Cenário 2: Mesmo que um transporte customizado ignore `fencing.expiresAt` e retorne 200 após expiração,
+      // o próprio executeFencedErpReconciliation detecta a expiração no release e rejeita com 409 ERP_RECONCILIATION_LEASE_EXPIRED!
+      await expect(executeFencedErpReconciliation(conn.db, biz.workspaceId, biz.erpDestinationId, async (payload) => {
+        expect(payload.fencing?.epoch).toBe(3);
+        await Bun.sleep(1150);
+        return { status: 'RECONCILIADO' };
+      }, { leaseTtlMs: 1000 })).rejects.toMatchObject({ status: 409, code: 'ERP_RECONCILIATION_LEASE_EXPIRED' });
+
+      // Cenário 3: Reconciliador com epoch inferior (stale) enviado manualmente ao Mock ERP após epoch=2 já aplicado é rejeitado com 409 ERP_RECONCILIATION_STALE!
+      const staleRes = await driftyErp.handle(new Request('http://localhost/api/v1/erp/reconcile', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${biz.adminToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          warehouse: { [biz.sku]: 77 },
+          receipts: [],
+          adjustments: [],
+          fencing: { token: crypto.randomUUID(), epoch: 1, expiresAt: new Date(Date.now() + 60_000).toISOString() },
+        }),
+      }));
+      expect(staleRes.status).toBe(409);
+      expect((await staleRes.json() as { error: { code: string } }).error.code).toBe('ERP_RECONCILIATION_STALE');
+      const invAfterStale = await (await driftyErp.handle(new Request('http://localhost/api/v1/erp/inventory', {
+        headers: { authorization: `Bearer ${biz.adminToken}` },
+      }))).json() as { warehouse: Record<string, number> };
+      expect(invAfterStale.warehouse[biz.sku]).toBe(5);
+    } finally {
+      if (prevAllowed === undefined) delete process.env.ERP_ALLOWED_ORIGINS;
+      else process.env.ERP_ALLOWED_ORIGINS = prevAllowed;
+    }
+  });
+
+  test('Migration 0009 -> 0010 -> 0011 preserva registros existentes em erp_destinations e valida check constraints de lease e epoch', async () => {
+    const tempDbName = `omnihub_mig0011_verify_${crypto.randomUUID().replaceAll('-', '').slice(0, 10)}`;
     const files = (await readdir(migrationsDir)).filter(f => f.endsWith('.sql')).sort();
-    const pre0010 = files.filter(f => !f.startsWith('0010_'));
-    const mig0010 = files.find(f => f.startsWith('0010_'));
-    expect(mig0010).toBeDefined();
+    const pre0010 = files.filter(f => !f.startsWith('0010_') && !f.startsWith('0011_'));
+    const post0009 = files.filter(f => f.startsWith('0010_') || f.startsWith('0011_'));
+    expect(post0009.length).toBe(2);
 
     await conn.client.unsafe(`CREATE DATABASE "${tempDbName}"`);
     const baseUrl = new URL(requireTestDatabaseUrl(testDatabaseUrl!, process.env.DATABASE_URL));
@@ -819,23 +921,26 @@ describe.skipIf(!testDatabaseUrl)('TASK-018 — Regressões QA (BUG-1A, BUG-1B, 
       const userId = crypto.randomUUID();
       const wsId = crypto.randomUUID();
       const destId = crypto.randomUUID();
-      await migConn.client.unsafe(`INSERT INTO users (id, name, email, password_hash) VALUES ('${userId}', 'Mig User', 'mig0010@example.invalid', 'hash')`);
+      await migConn.client.unsafe(`INSERT INTO users (id, name, email, password_hash) VALUES ('${userId}', 'Mig User', 'mig0011@example.invalid', 'hash')`);
       await migConn.client.unsafe(`INSERT INTO workspaces (id, owner_id, kind, name) VALUES ('${wsId}', '${userId}', 'ACCOUNT', 'Mig Test')`);
       await migConn.client.unsafe(`INSERT INTO erp_destinations (id, workspace_id, config_key, endpoint_origin, state) VALUES ('${destId}', '${wsId}', 'MIG-KEY', 'http://mock-erp-mig:3002', 'ACTIVE')`);
 
-      const mig0010Sql = await readFile(`${migrationsDir}/${mig0010!}`, 'utf8');
-      for (const stmt of mig0010Sql.split('--> statement-breakpoint')) {
-        if (stmt.trim()) await migConn.client.unsafe(stmt);
+      for (const migFile of post0009) {
+        const migSql = await readFile(`${migrationsDir}/${migFile}`, 'utf8');
+        for (const stmt of migSql.split('--> statement-breakpoint')) {
+          if (stmt.trim()) await migConn.client.unsafe(stmt);
+        }
       }
 
-      const rows = await migConn.client.unsafe<{ id: string; reconcile_lease_token: string | null; reconcile_lease_until: Date | null }[]>(
-        `SELECT id, reconcile_lease_token, reconcile_lease_until FROM erp_destinations WHERE id = '${destId}'`,
+      const rows = await migConn.client.unsafe<{ id: string; reconcile_lease_token: string | null; reconcile_lease_until: Date | null; reconcile_epoch: number }[]>(
+        `SELECT id, reconcile_lease_token, reconcile_lease_until, reconcile_epoch FROM erp_destinations WHERE id = '${destId}'`,
       );
       expect(rows).toHaveLength(1);
       expect(rows[0]!.reconcile_lease_token).toBeNull();
       expect(rows[0]!.reconcile_lease_until).toBeNull();
+      expect(rows[0]!.reconcile_epoch).toBe(0);
 
-      // Check constraint erp_destinations_reconcile_lease_pair rejeita token sem until e until sem token!
+      // Check constraints rejeitam par incompleto de lease e epoch negativo!
       let tokenOnlyRejected = false;
       try {
         await migConn.client.unsafe(`UPDATE erp_destinations SET reconcile_lease_token = '${crypto.randomUUID()}', reconcile_lease_until = NULL WHERE id = '${destId}'`);
@@ -851,6 +956,14 @@ describe.skipIf(!testDatabaseUrl)('TASK-018 — Regressões QA (BUG-1A, BUG-1B, 
         untilOnlyRejected = true;
       }
       expect(untilOnlyRejected).toBe(true);
+
+      let negativeEpochRejected = false;
+      try {
+        await migConn.client.unsafe(`UPDATE erp_destinations SET reconcile_epoch = -1 WHERE id = '${destId}'`);
+      } catch {
+        negativeEpochRejected = true;
+      }
+      expect(negativeEpochRejected).toBe(true);
     } finally {
       await migConn.client.end();
       await conn.client.unsafe(`DROP DATABASE IF EXISTS "${tempDbName}"`);

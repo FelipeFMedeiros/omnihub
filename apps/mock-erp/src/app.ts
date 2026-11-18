@@ -26,6 +26,7 @@ export function createMockErp(options: MockErpOptions) {
   const receipts = new Map<string, { digest: string; protocol: string; summary: MockErpReceiptSummary }>();
   const adjustments = new Map<string, { sku: string; delta: number; balance: number; delivered: boolean }>();
   let inFlightOrders = 0, inFlightAdjustments = 0;
+  let lastFencingEpoch: number | null = null, lastFencingToken: string | null = null;
   let config: ChaosConfig = { minMs: 250, maxMs: 600, failureRate: 0.05, sequence: [], ...options.chaos };
   if (!validChaos(config) || options.adminToken.length < 32 || options.webhookSecret.length < 32) throw new Error('Configure credenciais locais e parametros validos do Mock ERP.');
   const sleep = options.sleep ?? Bun.sleep, random = options.random ?? Math.random, transport = options.transport ?? fetch;
@@ -82,6 +83,18 @@ export function createMockErp(options: MockErpOptions) {
       if (inFlightOrders > 0 || inFlightAdjustments > 0 || [...adjustments.values()].some(item => !item.delivered)) {
         return status(409, { error: { code: 'ERP_WORK_IN_PROGRESS', message: 'Operacao em voo ou callback pendente no Mock ERP; aguarde a conclusao.' } });
       }
+      if (body.fencing) {
+        const expiresAtMs = Date.parse(body.fencing.expiresAt);
+        if (!Number.isFinite(expiresAtMs)) {
+          return status(422, { error: { code: 'INVALID_RECONCILIATION_FENCING', message: 'Expiracao do fence de reconciliacao invalida.' } });
+        }
+        if (Date.now() > expiresAtMs) {
+          return status(409, { error: { code: 'ERP_RECONCILIATION_LEASE_EXPIRED', message: 'Lease de reconciliacao expirado antes da aplicacao.' } });
+        }
+        if (lastFencingEpoch !== null && (body.fencing.epoch < lastFencingEpoch || (body.fencing.epoch === lastFencingEpoch && body.fencing.token !== lastFencingToken))) {
+          return status(409, { error: { code: 'ERP_RECONCILIATION_STALE', message: 'Snapshot de reconciliacao obsoleto.' } });
+        }
+      }
       const nextWarehouse = new Map<string, number>();
       for (const [sku, qty] of Object.entries(body.warehouse)) {
         if (!sku.trim() || sku !== sku.trim() || sku.length > 100 || !Number.isInteger(qty) || qty < 0 || qty > 2147483647) {
@@ -133,10 +146,19 @@ export function createMockErp(options: MockErpOptions) {
       for (const [code, entry] of nextReceipts) receipts.set(code, entry);
       adjustments.clear();
       for (const [movementId, entry] of nextAdjustments) adjustments.set(movementId, entry);
+      if (body.fencing) {
+        lastFencingEpoch = body.fencing.epoch;
+        lastFencingToken = body.fencing.token;
+      }
       return { status: 'RECONCILIADO', warehouse: Object.fromEntries(warehouse), restoredReceipts: receipts.size, restoredAdjustments: adjustments.size };
     }, {
       body: t.Object({
         warehouse: t.Record(t.String({ minLength: 1, maxLength: 100 }), t.Integer({ minimum: 0, maximum: 2147483647 })),
+        fencing: t.Optional(t.Object({
+          token: t.String({ format: 'uuid' }),
+          epoch: t.Integer({ minimum: 1, maximum: 2147483647 }),
+          expiresAt: t.String({ minLength: 1 }),
+        }, { additionalProperties: false })),
         receipts: t.Optional(t.Array(t.Object({
           codigoPedido: t.String({ minLength: 1, maxLength: 200 }),
           digest: t.String({ pattern: '^[0-9a-f]{64}$' }),
