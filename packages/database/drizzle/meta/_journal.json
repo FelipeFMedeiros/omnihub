@@ -71,6 +71,13 @@
       "when": 1794875004478,
       "tag": "0009_compose_erp_origins",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1794967383119,
+      "tag": "0010_curved_mister_sinister",
+      "breakpoints": true
     }
   ]
 }

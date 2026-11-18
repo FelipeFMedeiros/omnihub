@@ -4,7 +4,7 @@ import { and, asc, eq } from 'drizzle-orm';
 import { approvedErpOrigin } from '../src/config/erp-target';
 import type { ErpTargetBinding } from '../src/config/runtime';
 import { HubError } from '../src/errors';
-import { inspectHubErpCoherence } from '../src/services/business-provisioning.service';
+import { executeFencedErpReconciliation, inspectHubErpCoherence } from '../src/services/business-provisioning.service';
 
 const args = process.argv.slice(2);
 function flag(name: string): string | undefined {
@@ -47,8 +47,22 @@ async function erpRequest<T>(target: ErpTargetBinding, path: string, body?: unkn
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   if (!response.ok) {
-    await response.body?.cancel();
-    throw new HubError(response.status === 409 ? 409 : 503, 'ERP_HTTP_ERROR', `Mock ERP respondeu HTTP ${response.status} em ${path}.`);
+    let remoteCode = 'ERP_HTTP_ERROR';
+    let remoteMessage = `Mock ERP respondeu HTTP ${response.status} em ${path}.`;
+    try {
+      const text = await response.text();
+      if (text.length <= 4096) {
+        const parsed = JSON.parse(text) as { error?: { code?: unknown; message?: unknown } };
+        if (parsed?.error && typeof parsed.error.code === 'string' && /^[A-Z0-9_]{3,80}$/.test(parsed.error.code)) {
+          remoteCode = parsed.error.code;
+        }
+        if (parsed?.error && typeof parsed.error.message === 'string' && parsed.error.message.length <= 300) {
+          remoteMessage = parsed.error.message;
+        }
+      }
+    } catch { /* Mantém código e mensagem genéricos sem ecoar corpo bruto. */ }
+    const status = response.status === 409 ? 409 : response.status === 422 ? 422 : 503;
+    throw new HubError(status, remoteCode, remoteMessage);
   }
   return await response.json() as T;
 }
@@ -124,28 +138,39 @@ try {
       configKey: target.configKey,
       adjustment: result,
     }, null, 2));
-  } else if (action === 'reconcile-check' || action === 'reconcile') {
+  } else if (action === 'reconcile-check') {
     const [inv, orders] = await Promise.all([
       erpRequest<{ warehouse: Record<string, number> }>(target, '/api/v1/erp/inventory'),
       erpRequest<{ data: { codigoPedido: string; protocoloErp: string }[] }>(target, '/api/v1/erp/orders'),
     ]);
     const coherence = await inspectHubErpCoherence(db, workspaceId, target.erpDestinationId, inv.warehouse, orders.data);
-    if (action === 'reconcile-check') {
-      const { reconciliationPayload: _omit, ...publicReport } = coherence;
-      console.log(JSON.stringify({ ...publicReport, configKey: target.configKey }, null, 2));
-    } else {
-      if (!args.includes('--confirm-reconcile')) {
-        throw new HubError(422, 'CONFIRMATION_REQUIRED', 'Passe --confirm-reconcile para alinhar o simulador em memória ao estado confirmado do Hub.');
-      }
-      const applied = await erpRequest<Record<string, unknown>>(target, '/api/v1/erp/reconcile', coherence.reconciliationPayload);
-      console.log(JSON.stringify({
-        workspaceId,
-        erpDestinationId: target.erpDestinationId,
-        configKey: target.configKey,
-        previousCoherent: coherence.coherent,
-        reconcileResult: applied,
-      }, null, 2));
+    const { reconciliationPayload: _omit, ...publicReport } = coherence;
+    console.log(JSON.stringify({ ...publicReport, configKey: target.configKey }, null, 2));
+  } else if (action === 'reconcile') {
+    if (!args.includes('--confirm-reconcile')) {
+      throw new HubError(422, 'CONFIRMATION_REQUIRED', 'Passe --confirm-reconcile para alinhar o simulador em memória ao estado confirmado do Hub.');
     }
+    const { result } = await executeFencedErpReconciliation(
+      db,
+      workspaceId,
+      target.erpDestinationId,
+      async (payload) => {
+        const [inv, orders] = await Promise.all([
+          erpRequest<{ warehouse: Record<string, number> }>(target, '/api/v1/erp/inventory'),
+          erpRequest<{ data: { codigoPedido: string; protocoloErp: string }[] }>(target, '/api/v1/erp/orders'),
+        ]);
+        const before = await inspectHubErpCoherence(db, workspaceId, target.erpDestinationId, inv.warehouse, orders.data);
+        const applied = await erpRequest<Record<string, unknown>>(target, '/api/v1/erp/reconcile', payload);
+        return { previousCoherent: before.coherent, reconcileResult: applied };
+      },
+    );
+    console.log(JSON.stringify({
+      workspaceId,
+      erpDestinationId: target.erpDestinationId,
+      configKey: target.configKey,
+      previousCoherent: result.previousCoherent,
+      reconcileResult: result.reconcileResult,
+    }, null, 2));
   } else {
     throw new HubError(422, 'ERP_OPS_UNKNOWN_ACTION', 'Ações suportadas: inventory, orders, adjust, reconcile-check, reconcile.');
   }

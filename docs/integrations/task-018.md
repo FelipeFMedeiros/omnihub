@@ -24,26 +24,37 @@ Guia operacional executável para o provisionamento controlado do negócio alvo,
    - `configKey` exclusivo (`MELI-DEDICATED-MOCK`), `MOCK_ERP_ADMIN_TOKEN` e `ERP_WEBHOOK_SECRET` gerados via CSPRNG (256 bits) em `mock-meli.env`, callback escopado `/api/webhooks/erp-stock/<erpDestinationId>`, `MOCK_ERP_WAREHOUSE_JSON={"SKU-MELI-TESTE-01":5}` e perfil inicial controlado sem caos (`minMs = 0`, `maxMs = 0`, `failureRate = 0`).
    - Bloqueio estrutural contra compartilhamento de `TASK015-MOCK` ou `http://mock-erp:3002`: a demonstração sintética existente permanece intacta em `mock-erp`.
    - Inclusão em `erp-targets.json` e `ERP_ALLOWED_ORIGINS` (`runtime.env`) preserva integralmente entradas existentes de outros negócios e grava backup privado automático em `access-backups/` antes de qualquer escrita atômica.
-3. **Proteção contra vínculo sintético em loja oficial**:
+3. **Proteção contra vínculo sintético e separação entre vínculo de entrada e sincronização de saída**:
    - `POST /api/v1/dashboard/mappings` rejeita `MLB1234567890` e prefixos `sandbox-*` com `422 SYNTHETIC_ITEM_FORBIDDEN` quando a conexão selecionada é `OFFICIAL_TEST_USER`, mantendo compatibilidade total em conexões `LOCAL_FIXTURE`.
+   - `spoke_mappings.sync_enabled` controla **somente a publicação de saldo de saída** (`CompilerPipeline.syncStockNow`): vínculos `MLB...` válidos com `syncEnabled = 'N'` continuam resolvendo pedidos de entrada para o `sku` canônico (bloqueando IDs sintéticos em conexões oficiais), sem executar `updateStock` no Mercado Livre. Quando `syncEnabled = 'N'` é usado (ex.: `unsupported_multi_origin`), o ciclo interno de reserva canônica e faturamento no ERP (`5/0/5 → 5/1/4 → 4/0/4`) ocorre integralmente, mas **não há baixa automática de estoque no anúncio externo** (limitação explícita desta PoC para estoques multi-origem/Full).
 4. **Custódia única OAuth e suporte a User Products**:
    - O utilitário `docker:meli-listing` executa dentro do container `app`, compartilhando o mesmo `ConnectionCredentialStore` (lease SQL persistente de 2 minutos + `/run/secrets/connection-keys`). Nenhum token é copiado para fora do Hub.
    - `MeliClient.updateStock` mantém `PUT /items/:id[/variations/:varId]` para o modelo clássico e suporta automaticamente `GET /user-products/:id/stock` + `PUT /user-products/:id/stock/type/selling_address` com cabeçalho otimista `x-version` quando a conta/anúncio utiliza estoque distribuído em `selling_address`.
+5. **Reconciliação ERP com fence durável e digest canônico determinístico (`0010`)**:
+   - `hashLegacyErpOrder` serializa `LegacyErpOrderPayload` em ordem canônica determinística de chaves (preservando a ordem exata dos itens de `itens_pedido`), garantindo SHA-256 idêntico entre o objeto validado pelo Elysia no Mock ERP e o payload lido de `jsonb` no PostgreSQL.
+   - `executeFencedErpReconciliation` bloqueia reconciliação (`409 ERP_WORK_IN_PROGRESS`) se houver reservas ativas (`reserved_stock > 0`), `canonical_orders` em `PENDING`/`PAID`, `pipeline_jobs` em `QUEUED`/`PROCESSING` ou `erp_dispatches` pendentes/esgotados/não finalizados no negócio, grava um lease curto em `erp_destinations` (`reconcile_lease_token` / `reconcile_lease_until`) em transação SQL curta sem HTTP externo, executa o `POST /api/v1/erp/reconcile` fora do SQL enquanto bloqueia novas reservas/webhooks/despachos desse negócio, e libera o lease em `finally`. No Mock ERP, pedidos/ajustes em voo (inclusive durante `sleep`), callbacks não entregues ou recibos/ajustes omitidos do snapshot também são recusados com `409` sem mutar memória.
 
 ---
 
 ## 2. Comandos de provisionamento (Fase Operacional pós-QA)
 
-### 2.1 Preservar imagem anterior e atualizar imagem integrada (sem `down -v`)
+### 2.1 Backup dinâmico das imagens efetivamente em uso, migração SQL e atualização seletiva de `app` (sem `down -v`)
+
+No ambiente ativo, `app` e o `mock-erp` legado da demonstração podem executar imagens distintas (por exemplo, `:task006-meli-config` em `app` e `:task016017` em `mock-erp`), diferentes do fallback `:task015`. Sempre capture os `imageId` (`sha256:...`) reais dos containers ativos antes do `build`:
 
 ```powershell
-# 1. Preservar referência da imagem atual antes de recompilar
-docker image tag omnihub-integrated:task015 omnihub-integrated:pre-task018-backup
+# 1. Inspecionar imagens realmente em execução nos containers (somente leitura) e gravar backup protegido por serviço
+bun run docker:backup-images -- -BackupLabel pre-task018
+bun run docker:backup-images -- -BackupLabel pre-task018 -Apply
 
-# 2. Compilar nova imagem com os scripts de operador TASK-018
+# 2. Definir tag dedicada da imagem TASK-018 em docker/.env.docker (ou via $env:OMNIHUB_IMAGE) para não sobrescrever tags anteriores, e compilar app
+# (Garanta OMNIHUB_IMAGE=omnihub-integrated:task018 em docker/.env.docker para manter compose.integrated.yml e compose.meli-erp.yml alinhados)
 docker compose --env-file docker/.env.docker -f docker/compose.integrated.yml build app
 
-# 3. Recriar apenas app (mantém db, volume PostgreSQL, keyring e mock-erp da demo intactos)
+# 3. Aplicar migration 0010 (colunas anuláveis de lease de reconciliação em erp_destinations) sem reiniciar db nem mock-erp
+docker compose --env-file docker/.env.docker -f docker/compose.integrated.yml run --rm --no-deps migrate
+
+# 4. Recriar apenas app (mantém db, volume PostgreSQL, keyring e o container mock-erp legado da demo intactos)
 docker compose --env-file docker/.env.docker -f docker/compose.integrated.yml up -d --no-deps --force-recreate --wait app
 ```
 
@@ -103,12 +114,14 @@ bun run docker:erp -- -WorkspaceId UUID_WORKSPACE -Action reconcile-check
 O `mock-erp-meli` armazena `warehouse`, `receipts` e `adjustments` **em memória de processo**.
 - Se o container `mock-erp-meli` for reiniciado isoladamente após vendas ou reposições, sua memória volta ao estado inicial de `MOCK_ERP_WAREHOUSE_JSON` (`5` unidades e `0` recibos), enquanto o PostgreSQL do Hub conserva o saldo real (ex.: `4`) e os despachos `CONFIRMED`.
 - **Nunca use `adjust` nem reexecute seed para corrigir reinício de memória**, pois `adjust` representa entrada física nova e somaria unidades ao Hub via `ERP_SYNC`.
-- Para reconciliar explicitamente a memória do simulador ao estado durável confirmado no PostgreSQL do Hub (restaurando saldo físico e recibos `FAT-...` sem disparar webhook reverso):
+- Para reconciliar explicitamente a memória do simulador ao estado durável confirmado no PostgreSQL do Hub (restaurando saldo físico, recibos `FAT-...` e histórico `ERP_SYNC` sem disparar webhook reverso, exigindo quiescência estrita do negócio sem reservas/jobs/despachos em aberto):
 
 ```powershell
 bun run docker:erp -- -WorkspaceId UUID_WORKSPACE -Action reconcile-check
 bun run docker:erp -- -WorkspaceId UUID_WORKSPACE -Action reconcile -ConfirmReconcile
 ```
+
+- Se houver qualquer reserva ativa (`reserved_stock > 0`), pedido `PENDING`/`PAID`, job `QUEUED`/`PROCESSING`, despacho pendente/esgotado ou faturamento/callback em voo no Mock ERP, `reconcile` falha fechado com **`409 ERP_WORK_IN_PROGRESS`** (ou **`409 ERP_RECONCILIATION_CONFLICT`** se a memória contiver recibo/ajuste divergente), preservando integralmente SQL, reservas, orçamento de 3 tentativas e estado do simulador, sem bloquear outros negócios.
 
 ### Proposta avaliada: console visual mínimo de operação/teste do Mock ERP (evolução futura)
 
@@ -193,7 +206,7 @@ bun run docker:meli-listing -- `
 
 1. No painel do Hub (origem HTTPS canônica ativa), abrir **Estoque** $\rightarrow$ `SKU-MELI-TESTE-01` $\rightarrow$ **Vincular anúncio**.
 2. Selecionar a loja oficial `MERCADO_LIVRE` (`OFFICIAL_TEST_USER`), informar o `MLB...` real obtido no Passo 2 e `variation_id` se o item possuir variação.
-3. Manter `Sincronização de saldo = Habilitada` quando `stockModel` for `classic_item` ou `user_product_selling_address` (ou `Desabilitada` se `unsupported_multi_origin`).
+3. Manter `Sincronização de saldo = Habilitada` (`syncEnabled = 'Y'`) quando `stockModel` for `classic_item` ou `user_product_selling_address`. Caso o anúncio utilize `unsupported_multi_origin` (`seller_warehouse` / `meli_facility` Full), selecione `Desabilitada` (`syncEnabled = 'N'`): o pedido de entrada continuará sendo resolvido para `SKU-MELI-TESTE-01`, reservado e faturado no Mock ERP dedicado, porém **sem atualização automática de saldo de saída no Mercado Livre**.
 
 ### Passo 4 — Comprar 1 unidade com o comprador de teste
 
@@ -232,10 +245,14 @@ bun run docker:meli-listing -- `
   -ConnectionId UUID_CONEXAO_OFICIAL `
   -ExpectedSellerId ID_VENDEDOR_TESTE
 
-# 2. (Se necessário reverter configuração de runtime/targets do Docker sem perder banco ou chaves)
+# 2. (Se necessário reverter configuração e imagem de app sem recriar o mock-erp legado e sem apagar banco/volumes)
 Get-ChildItem output/task-015/private/access-backups -Name
+Get-ChildItem output/task-015/private/image-backups -Name
 Copy-Item -LiteralPath 'output/task-015/private/access-backups/<backup-erp-targets>.json' -Destination 'output/task-015/private/erp-targets.json' -Force
 Copy-Item -LiteralPath 'output/task-015/private/access-backups/<backup-runtime>.env' -Destination 'output/task-015/private/runtime.env' -Force
 docker compose --env-file docker/.env.docker -f docker/compose.integrated.yml -f docker/compose.meli-erp.yml stop mock-erp-meli
+# Use a tag imutável de backup registrada para 'app' em image-backups/backup-<projeto>-pre-task018.json (não recrie mock-erp legado!)
+$env:OMNIHUB_IMAGE = 'omnihub-backup:omnihub-task015-app-pre-task018'
 docker compose --env-file docker/.env.docker -f docker/compose.integrated.yml up -d --no-deps --force-recreate --wait app
+Remove-Item Env:OMNIHUB_IMAGE
 ```

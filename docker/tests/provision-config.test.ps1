@@ -63,5 +63,29 @@ $existingReport = Join-Path $f7.Folder 'report.json'
 [IO.File]::WriteAllText($existingReport, '{}', $utf8)
 Invoke-ExpectFailure 'reject-overwrite-existing-report' @('-WorkspaceId', $ws1, '-OwnerUserId', $owner, '-ConnectionId', $conn, '-ExpectedSellerId', '12345', '-ReportPath', $existingReport) $f7
 
+$backupScript = Join-Path $repo 'docker/backup-runtime-images.ps1'
+function Invoke-BackupExpectFailure([string]$CaseName, [string[]]$ExtraArgs, [hashtable]$Fixture) {
+  $argsList = @('-NoProfile', '-File', $backupScript, '-ConfigPath', $Fixture.Config) + $ExtraArgs
+  $ErrorActionPreference = 'Continue'
+  $out = (& powershell @argsList 2>&1 | Out-String)
+  $code = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  Assert-True ($code -ne 0) "$CaseName expected non-zero exit code."
+  Assert-True (!$out.Contains('synthetic-key-material-preserve')) "$CaseName leaked keyring material."
+  $script:passed++
+  Write-Output "PASS $CaseName"
+}
+
+$f8 = New-FixtureFolder 'reject-bad-backup-label'
+Invoke-BackupExpectFailure 'reject-invalid-backup-label' @('-BackupLabel', 'BAD LABEL!') $f8
+
+$f9 = New-FixtureFolder 'reject-existing-backup-manifest'
+$existingBackupManifest = Join-Path $f9.Folder 'existing-manifest.json'
+[IO.File]::WriteAllText($existingBackupManifest, '{}', $utf8)
+Invoke-BackupExpectFailure 'reject-overwrite-existing-backup-manifest' @('-ProjectName', 'omnihub-nonexistent-guard', '-ManifestPath', $existingBackupManifest) $f9
+
+$f10 = New-FixtureFolder 'reject-missing-project-app-container'
+Invoke-BackupExpectFailure 'reject-missing-running-app-container' @('-ProjectName', 'omnihub-nonexistent-guard-018') $f10
+
 Remove-Item -LiteralPath $root -Recurse -Force
-Write-Output "$passed provisioner configuration guard cases passed; no real containers, databases or credentials were used."
+Write-Output "$passed provisioner & image-backup configuration guard cases passed; no real containers, databases or credentials were used."

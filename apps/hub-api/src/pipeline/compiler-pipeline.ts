@@ -1,6 +1,6 @@
 import { requireWorker, type WorkerContext } from '../services/context';
 import { createHash } from 'node:crypto';
-import { AdapterError, emitCanonicalOrderToLegacyErp, type SpokeGateway } from '@omnihub/marketplace-adapters';
+import { AdapterError, emitCanonicalOrderToLegacyErp, validateSpokeMapping, type SpokeGateway } from '@omnihub/marketplace-adapters';
 import { isCanonicalOrder } from '@omnihub/canonical-ir';
 import { canonicalOrders, erpDispatches, pipelineJobs, products, spokeMappings, type Database, type JsonValue } from '@omnihub/database';
 import { and, asc, eq, inArray, lt, or, sql } from 'drizzle-orm';
@@ -65,7 +65,14 @@ export class CompilerPipeline {
           // Recurso autenticado cancela pelo identificador; não inventa cliente para fabricar IR.
           start=performance.now();result=await ingestion.cancel(job.source,job.externalOrderId);times.reserveMs=performance.now()-start;
         } else {
-          const mappings = await this.db.select({ externalItemId: spokeMappings.externalItemId, externalVariantId: spokeMappings.externalVariantId, sku: products.sku }).from(spokeMappings).innerJoin(products, eq(products.id, spokeMappings.productId)).where(and(eq(spokeMappings.workspaceId, this.context.workspaceId), eq(spokeMappings.connectionId, this.context.connectionId), eq(spokeMappings.marketplace, job.source), eq(spokeMappings.syncEnabled, 'Y')));
+          // syncEnabled controla somente publicação de saldo de saída (syncStockNow); vínculos válidos com syncEnabled='N' continuam resolvendo pedidos de entrada.
+          const rawMappings = await this.db.select({ externalItemId: spokeMappings.externalItemId, externalVariantId: spokeMappings.externalVariantId, sku: products.sku })
+            .from(spokeMappings)
+            .innerJoin(products, and(eq(products.workspaceId, spokeMappings.workspaceId), eq(products.id, spokeMappings.productId)))
+            .where(and(eq(spokeMappings.workspaceId, this.context.workspaceId), eq(spokeMappings.connectionId, this.context.connectionId), eq(spokeMappings.marketplace, job.source)));
+          const mappings = rawMappings.filter(m => {
+            try { validateSpokeMapping(job.source, m, this.transportMode); return true; } catch { return false; }
+          });
           start = performance.now(); const parsed = input.parse({ canonicalOrderId: Bun.randomUUIDv7(), mappings }); times.parseMs = performance.now() - start;
           if (parsed.status !== 'PAID') throw new HubError(422,'ORDER_NOT_READY','O primeiro pipeline aceita vendas com pagamento confirmado.');
           start = performance.now(); if (!isCanonicalOrder(parsed)) throw new HubError(422, 'IR_SEMANTIC_VALIDATION_ERROR', 'IR inválida.'); times.validationMs = performance.now() - start;
@@ -104,7 +111,7 @@ export class CompilerPipeline {
   }
   private async syncStockNow(skus: readonly string[]) {
     await this.validate();
-    const mappings = await this.db.select({ mapping: spokeMappings, product: products }).from(spokeMappings).innerJoin(products, eq(products.id, spokeMappings.productId))
+    const mappings = await this.db.select({ mapping: spokeMappings, product: products }).from(spokeMappings).innerJoin(products, and(eq(products.workspaceId, spokeMappings.workspaceId), eq(products.id, spokeMappings.productId)))
       .where(and(eq(spokeMappings.workspaceId, this.context.workspaceId), eq(spokeMappings.connectionId, this.context.connectionId), eq(spokeMappings.marketplace, this.gateway.source), eq(spokeMappings.syncEnabled, 'Y'), inArray(products.sku, [...new Set(skus)])));
     let failed = false;
     for (const { mapping, product } of mappings) {

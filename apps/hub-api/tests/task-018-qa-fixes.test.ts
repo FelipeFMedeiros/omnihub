@@ -1,0 +1,859 @@
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { randomBytes } from 'node:crypto';
+import { readdir, readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { migrate } from 'drizzle-orm/postgres-js/migrator';
+import {
+  canonicalOrders,
+  connectionCredentials,
+  connections,
+  createDatabase,
+  erpAttempts,
+  erpDestinations,
+  erpDispatches,
+  inventoryLedger,
+  pipelineJobs,
+  products,
+  spokeMappings,
+  users,
+  workspaces,
+} from '@omnihub/database';
+import { requireTestDatabaseUrl } from '@omnihub/database/testing';
+import {
+  decodeLegacyErpOrder,
+  emitCanonicalOrderToLegacyErp,
+  hashLegacyErpOrder,
+  MeliClient,
+  MeliGateway,
+  signInternalBody,
+  type MeliTokens,
+  type SpokeGateway,
+} from '@omnihub/marketplace-adapters';
+import enriched from '../../../packages/marketplace-adapters/tests/fixtures/meli-order-enriched.json';
+import { createMockErp } from '../../mock-erp/src/app';
+import { createApp } from '../src/app';
+import type { ErpTargetBinding } from '../src/config/runtime';
+import { HubError } from '../src/errors';
+import { CompilerPipeline, jsonValue } from '../src/pipeline/compiler-pipeline';
+import {
+  applyBusinessProvisioning,
+  DEFAULT_TASK018_SCENARIO,
+  executeFencedErpReconciliation,
+  inspectHubErpCoherence,
+} from '../src/services/business-provisioning.service';
+import { ConnectionRuntime } from '../src/services/connection-runtime';
+import { ConnectionsService } from '../src/services/connections.service';
+import { CredentialCipher } from '../src/services/credential-cipher';
+import { ErpDispatchService } from '../src/services/erp-dispatch.service';
+import { InventoryService } from '../src/services/inventory.service';
+import { OrderIngestionService } from '../src/services/order-ingestion.service';
+import { testDatabaseUrl } from './helpers';
+
+const cipher = new CredentialCipher('v1', new Map([['v1', randomBytes(32)]]));
+const migrationsDir = fileURLToPath(new URL('../../../packages/database/drizzle', import.meta.url));
+
+describe.skipIf(!testDatabaseUrl)('TASK-018 — Regressões QA (BUG-1A, BUG-1B, FINDING-3 e Migration 0010)', () => {
+  let conn: ReturnType<typeof createDatabase>;
+  const createdUsers: string[] = [];
+  const createdWorkspaces: string[] = [];
+
+  beforeAll(async () => {
+    conn = createDatabase(requireTestDatabaseUrl(testDatabaseUrl!, process.env.DATABASE_URL), 12);
+    await migrate(conn.db, { migrationsFolder: migrationsDir });
+  });
+
+  afterEach(async () => {
+    if (!conn || createdWorkspaces.length === 0) return;
+    await conn.db.transaction(async (tx) => {
+      await tx.delete(pipelineJobs).where(inArray(pipelineJobs.workspaceId, createdWorkspaces));
+      await tx.delete(erpAttempts).where(inArray(erpAttempts.workspaceId, createdWorkspaces));
+      await tx.delete(erpDispatches).where(inArray(erpDispatches.workspaceId, createdWorkspaces));
+      await tx.delete(inventoryLedger).where(inArray(inventoryLedger.workspaceId, createdWorkspaces));
+      await tx.delete(canonicalOrders).where(inArray(canonicalOrders.workspaceId, createdWorkspaces));
+      await tx.delete(spokeMappings).where(inArray(spokeMappings.workspaceId, createdWorkspaces));
+      await tx.delete(products).where(inArray(products.workspaceId, createdWorkspaces));
+      await tx.delete(erpDestinations).where(inArray(erpDestinations.workspaceId, createdWorkspaces));
+      await tx.delete(connections).where(inArray(connections.workspaceId, createdWorkspaces));
+      await tx.delete(workspaces).where(inArray(workspaces.id, createdWorkspaces));
+      if (createdUsers.length) await tx.delete(users).where(inArray(users.id, createdUsers));
+    });
+    createdWorkspaces.length = 0;
+    createdUsers.length = 0;
+  });
+
+  afterAll(async () => {
+    if (conn) await conn.client.end();
+  });
+
+  async function seedProvisionedBusiness(tag: string, sellerId: string) {
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const [user] = await conn.db.insert(users).values({
+      name: `Operador QA ${tag}`,
+      email: `qa-fix-${tag}-${suffix}@example.invalid`,
+      passwordHash: 'argon2id-test-hash-not-used-for-login',
+    }).returning();
+    createdUsers.push(user!.id);
+
+    const [workspace] = await conn.db.insert(workspaces).values({
+      ownerId: user!.id,
+      kind: 'ACCOUNT',
+      name: `Negócio QA ${tag} ${suffix}`,
+    }).returning();
+    createdWorkspaces.push(workspace!.id);
+
+    const [connection] = await conn.db.insert(connections).values({
+      workspaceId: workspace!.id,
+      platform: 'MERCADO_LIVRE',
+      transportMode: 'OFFICIAL_TEST_USER',
+      state: 'ACTIVE',
+      credentialState: 'CONNECTED',
+      name: `Loja ${tag}`,
+      externalAccountId: sellerId,
+    }).returning();
+
+    const tokens: MeliTokens = {
+      accessToken: `access-${tag}-${suffix}`,
+      refreshToken: `refresh-${tag}-${suffix}`,
+      userId: sellerId,
+      expiresAt: Date.now() + 3_600_000,
+    };
+    const envelope = cipher.seal(tokens, { workspaceId: workspace!.id, connectionId: connection!.id, appId: '777888999', purpose: 'tokens' });
+    await conn.db.insert(connectionCredentials).values({
+      connectionId: connection!.id,
+      workspaceId: workspace!.id,
+      appId: '777888999',
+      envelope,
+      phase: 'READY',
+    });
+
+    const erpDestinationId = crypto.randomUUID();
+    const configKey = `MELI-QA-${tag.toUpperCase()}-${suffix}`;
+    const endpointOrigin = `http://mock-erp-${tag}-${suffix}:3002`;
+    const adminToken = `admin-token-${tag}-${suffix}-`.repeat(3);
+    const webhookSecret = `hmac-secret-${tag}-${suffix}-`.repeat(3);
+
+    const summary = await applyBusinessProvisioning(conn.db, {
+      workspaceId: workspace!.id,
+      verifiedOwnerId: user!.id,
+      connectionId: connection!.id,
+      expectedSellerId: sellerId,
+      erpDestinationId,
+      erpConfigKey: configKey,
+      erpEndpointOrigin: endpointOrigin,
+      allowedErpOrigins: endpointOrigin,
+    });
+
+    const erp = createMockErp({
+      adminToken,
+      webhookSecret,
+      hubWebhookUrl: `http://localhost/api/webhooks/erp-stock/${erpDestinationId}`,
+      warehouse: new Map([[summary.product.sku, summary.product.currentStock]]),
+      chaos: { minMs: 0, maxMs: 0, failureRate: 0 },
+      sleep: async () => {},
+    });
+
+    const target: ErpTargetBinding = {
+      workspaceId: workspace!.id,
+      erpDestinationId,
+      configKey,
+      url: endpointOrigin,
+      adminToken,
+      webhookSecret,
+      transport: req => erp.handle(req),
+    };
+
+    return {
+      userId: user!.id,
+      workspaceId: workspace!.id,
+      connectionId: connection!.id,
+      sellerId,
+      erpDestinationId,
+      configKey,
+      endpointOrigin,
+      adminToken,
+      webhookSecret,
+      productId: summary.product.id!,
+      sku: summary.product.sku,
+      erp,
+      target,
+      workerContext: {
+        workspaceId: workspace!.id,
+        connectionId: connection!.id,
+        source: 'MERCADO_LIVRE' as const,
+        transportMode: 'OFFICIAL_TEST_USER' as const,
+        erpDestinationId,
+      },
+    };
+  }
+
+  function makeCanonicalOrder(sku: string, quantity = 1, externalOrderId = String(2900000000000000 + Math.floor(Math.random() * 99999999))) {
+    return {
+      id: Bun.randomUUIDv7(),
+      source: 'MERCADO_LIVRE' as const,
+      externalOrderId,
+      createdAt: new Date('2026-11-17T20:00:00.000Z'),
+      status: 'PAID' as const,
+      totalAmountCents: 1000 * quantity,
+      customer: {
+        externalCustomerId: '888000111',
+        documentNumber: '12345678901',
+        name: 'Comprador Teste QA',
+        email: 'comprador.qa@example.invalid',
+      },
+      shippingAddress: {
+        street: 'Avenida Paulista',
+        number: '1000',
+        neighborhood: 'Bela Vista',
+        city: 'Sao Paulo',
+        state: 'SP',
+        postalCode: '01310100',
+      },
+      items: [{
+        sku,
+        externalItemId: 'MLB9988776655',
+        title: DEFAULT_TASK018_SCENARIO.product.title,
+        unitPriceCents: 1000,
+        quantity,
+        currency: 'BRL' as const,
+      }],
+    };
+  }
+
+  async function remoteReconcileOnMock(erp: ReturnType<typeof createMockErp>, adminToken: string, payload: unknown) {
+    const res = await erp.handle(new Request('http://localhost/api/v1/erp/reconcile', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    }));
+    const body = await res.json() as { error?: { code?: string; message?: string }; status?: string; warehouse?: Record<string, number> };
+    if (!res.ok) {
+      throw new HubError(res.status === 409 ? 409 : 503, body.error?.code ?? 'ERP_HTTP_ERROR', body.error?.message ?? 'Erro Mock ERP');
+    }
+    return body;
+  }
+
+  test('BUG-1A (Lado 1 da corrida): bloqueia reconcile (409 ERP_WORK_IN_PROGRESS) com reserva, job, despacho em curso/esgotado ou confirmação não finalizada, preservando orçamento de 3 tentativas e outros negócios', async () => {
+    const prevAllowed = process.env.ERP_ALLOWED_ORIGINS;
+    const bizA = await seedProvisionedBusiness('side1a', '920000101');
+    const bizB = await seedProvisionedBusiness('side1b', '920000102');
+    process.env.ERP_ALLOWED_ORIGINS = `${bizA.endpointOrigin},${bizB.endpointOrigin}`;
+
+    try {
+      // Caso 1: Job QUEUED em bizA (mesmo antes de reservar estoque) bloqueia reconcile de bizA, mas NÃO bloqueia bizB.
+      const [queuedJob] = await conn.db.insert(pipelineJobs).values({
+        workspaceId: bizA.workspaceId,
+        connectionId: bizA.connectionId,
+        erpDestinationId: bizA.erpDestinationId,
+        source: 'MERCADO_LIVRE',
+        transportMode: 'OFFICIAL_TEST_USER',
+        externalOrderId: '2990001',
+        fingerprint: 'fp-side1-queued',
+        state: 'QUEUED',
+      }).returning();
+
+      let remoteCallsA = 0;
+      await expect(executeFencedErpReconciliation(conn.db, bizA.workspaceId, bizA.erpDestinationId, async p => {
+        remoteCallsA++;
+        return remoteReconcileOnMock(bizA.erp, bizA.adminToken, p);
+      })).rejects.toMatchObject({ status: 409, code: 'ERP_WORK_IN_PROGRESS' });
+      expect(remoteCallsA).toBe(0);
+
+      // Negócio B reconcilia normalmente sem interferência de bizA.
+      const bizBRec = await executeFencedErpReconciliation(conn.db, bizB.workspaceId, bizB.erpDestinationId, p =>
+        remoteReconcileOnMock(bizB.erp, bizB.adminToken, p));
+      expect(bizBRec.result.status).toBe('RECONCILIADO');
+
+      await conn.db.delete(pipelineJobs).where(eq(pipelineJobs.id, queuedJob!.id));
+
+      // Caso 2 (Reprodução exata da probe2ReconcileInFlightBug do QA):
+      // Pedido reservado (5/1/4), Mock ERP já confirmou HTTP (warehouse = 4, 1 recibo), mas Hub ainda está em PROCESSING / antes de finalize().
+      const order1 = makeCanonicalOrder(bizA.sku, 1, '2990002');
+      await new OrderIngestionService(conn.db, { workspaceId: bizA.workspaceId, connectionId: bizA.connectionId }).ingest(order1, { qa: 1 });
+      const emitted1 = emitCanonicalOrderToLegacyErp(order1, `oh:${bizA.workspaceId}:${bizA.connectionId}:${order1.externalOrderId}`);
+      await conn.db.insert(erpDispatches).values({
+        workspaceId: bizA.workspaceId,
+        erpDestinationId: bizA.erpDestinationId,
+        externalIdempotencyKey: emitted1.codigo_pedido,
+        orderId: order1.id,
+        payload: jsonValue(emitted1),
+        state: 'PROCESSING',
+        attempts: 1,
+        leaseUntil: new Date(Date.now() + 60_000),
+      });
+
+      // Mock ERP já processou a baixa em memória (warehouse 5 -> 4, recibo gravado).
+      const erpConfirmRes = await bizA.erp.handle(new Request('http://localhost/api/legacy/orders', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${bizA.adminToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify(emitted1),
+      }));
+      expect(erpConfirmRes.status).toBe(200);
+      const { protocoloErp } = await erpConfirmRes.json() as { protocoloErp: string };
+
+      // Tentar reconciliar agora DEVE falhar com 409 ERP_WORK_IN_PROGRESS no Hub (e também com 409 ERP_RECONCILIATION_CONFLICT se batesse direto no Mock ERP omitindo recibo).
+      await expect(executeFencedErpReconciliation(conn.db, bizA.workspaceId, bizA.erpDestinationId, async p => {
+        remoteCallsA++;
+        return remoteReconcileOnMock(bizA.erp, bizA.adminToken, p);
+      })).rejects.toMatchObject({ status: 409, code: 'ERP_WORK_IN_PROGRESS' });
+      expect(remoteCallsA).toBe(0);
+
+      // Mesmo após persistir o protocolo CONFIRMED, enquanto canonical_orders.status === 'PAID' (antes de finalize), reconcile continua bloqueado!
+      await conn.db.update(erpDispatches).set({ state: 'CONFIRMED', protocol: protocoloErp, confirmedAt: new Date(), leaseUntil: null })
+        .where(eq(erpDispatches.orderId, order1.id));
+      await expect(executeFencedErpReconciliation(conn.db, bizA.workspaceId, bizA.erpDestinationId, async p => {
+        remoteCallsA++;
+        return remoteReconcileOnMock(bizA.erp, bizA.adminToken, p);
+      })).rejects.toMatchObject({ status: 409, code: 'ERP_WORK_IN_PROGRESS' });
+      expect(remoteCallsA).toBe(0);
+
+      // Agora finalize() roda: Hub vai a 4/0/4 e permanece 100% coerente com Mock ERP (4 + 1 recibo), SEM divergência permanente Hub=4/ERP=5!
+      const dispatchSvc = new ErpDispatchService(conn.db, bizA.workerContext, {
+        configKey: bizA.configKey,
+        url: bizA.endpointOrigin,
+        adminToken: bizA.adminToken,
+        transport: req => bizA.erp.handle(req),
+        sleep: async () => {},
+        random: () => 0,
+      });
+      await dispatchSvc.finalize(order1.id);
+
+      const invAfter = await (await bizA.erp.handle(new Request('http://localhost/api/v1/erp/inventory', {
+        headers: { authorization: `Bearer ${bizA.adminToken}` },
+      }))).json() as { warehouse: Record<string, number> };
+      const ordersAfter = await (await bizA.erp.handle(new Request('http://localhost/api/v1/erp/orders', {
+        headers: { authorization: `Bearer ${bizA.adminToken}` },
+      }))).json() as { data: { codigoPedido: string; protocoloErp: string }[] };
+      const coherenceAfterFinalize = await inspectHubErpCoherence(conn.db, bizA.workspaceId, bizA.erpDestinationId, invAfter.warehouse, ordersAfter.data);
+      expect(coherenceAfterFinalize.coherent).toBe(true);
+      expect(coherenceAfterFinalize.quiescent).toBe(true);
+      expect(coherenceAfterFinalize.products[0]).toMatchObject({ hubPhysicalStock: 4, hubReservedStock: 0, erpWarehouseStock: 4, matches: true });
+
+      // Caso 3: Despacho EXHAUSTED após 3 falhas 503 mantém reserva ativa (4/1/3) e orçamento persistente de 3 tentativas, bloqueando reconcile!
+      await bizA.erp.handle(new Request('http://localhost/api/v1/erp/chaos-config', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${bizA.adminToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ sequence: [503, 503, 503] }),
+      }));
+      const order2 = makeCanonicalOrder(bizA.sku, 1, '2990003');
+      await new OrderIngestionService(conn.db, { workspaceId: bizA.workspaceId, connectionId: bizA.connectionId }).ingest(order2, { qa: 2 });
+      const emitted2 = emitCanonicalOrderToLegacyErp(order2, `oh:${bizA.workspaceId}:${bizA.connectionId}:${order2.externalOrderId}`);
+      await conn.db.insert(erpDispatches).values({
+        workspaceId: bizA.workspaceId,
+        erpDestinationId: bizA.erpDestinationId,
+        externalIdempotencyKey: emitted2.codigo_pedido,
+        orderId: order2.id,
+        payload: jsonValue(emitted2),
+      });
+      await expect(dispatchSvc.dispatch(order2.id)).rejects.toMatchObject({ code: 'ERP_RETRIES_EXHAUSTED' });
+
+      await expect(executeFencedErpReconciliation(conn.db, bizA.workspaceId, bizA.erpDestinationId, async p =>
+        remoteReconcileOnMock(bizA.erp, bizA.adminToken, p))).rejects.toMatchObject({ status: 409, code: 'ERP_WORK_IN_PROGRESS' });
+
+      const [prodAfterExhausted] = await conn.db.select().from(products).where(eq(products.id, bizA.productId));
+      expect(prodAfterExhausted!.currentStock).toBe(4);
+      expect(prodAfterExhausted!.reservedStock).toBe(1);
+      const attemptsOrder2 = await conn.db.select().from(erpAttempts).where(eq(erpAttempts.orderId, order2.id));
+      expect(attemptsOrder2).toHaveLength(3);
+      await expect(dispatchSvc.dispatch(order2.id)).rejects.toMatchObject({ code: 'ERP_RETRIES_EXHAUSTED' });
+      expect(await conn.db.select().from(erpAttempts).where(eq(erpAttempts.orderId, order2.id))).toHaveLength(3);
+
+      const [destRow] = await conn.db.select().from(erpDestinations).where(eq(erpDestinations.id, bizA.erpDestinationId));
+      expect(destRow!.reconcileLeaseToken).toBeNull();
+      expect(destRow!.reconcileLeaseUntil).toBeNull();
+    } finally {
+      if (prevAllowed === undefined) delete process.env.ERP_ALLOWED_ORIGINS;
+      else process.env.ERP_ALLOWED_ORIGINS = prevAllowed;
+    }
+  });
+
+  test('BUG-1A (Lado 2 da corrida): após aquisição do snapshot/fence e antes do término do HTTP reconcile, novas reservas, webhooks, restocks e despachos falham fechado (409 ERP_WORK_IN_PROGRESS) sem segurar transação SQL aberta', async () => {
+    const prevAllowed = process.env.ERP_ALLOWED_ORIGINS;
+    const bizA = await seedProvisionedBusiness('side2a', '920000201');
+    const bizB = await seedProvisionedBusiness('side2b', '920000202');
+    const altDestId = crypto.randomUUID();
+    const altOrigin = `http://mock-erp-alt-${altDestId.slice(0, 8)}:3002`;
+    await conn.db.insert(erpDestinations).values({
+      id: altDestId,
+      workspaceId: bizA.workspaceId,
+      configKey: 'MELI-QA-ALT',
+      endpointOrigin: altOrigin,
+      state: 'DISABLED',
+    });
+    process.env.ERP_ALLOWED_ORIGINS = `${bizA.endpointOrigin},${bizB.endpointOrigin},${altOrigin}`;
+
+    try {
+      let enteredRemote!: () => void;
+      let releaseRemote!: () => void;
+      const remoteEntered = new Promise<void>(resolve => { enteredRemote = resolve; });
+      const remoteGate = new Promise<void>(resolve => { releaseRemote = resolve; });
+
+      const gatewayA: SpokeGateway = {
+        source: 'MERCADO_LIVRE',
+        externalAccountId: bizA.sellerId,
+        identifyNotification: () => ({ source: 'MERCADO_LIVRE', externalOrderId: '3990001' }),
+        loadOrder: async () => { throw new Error('Should not load order while fenced'); },
+        updateStock: async () => {},
+        checkConnection: async () => ({ testUser: true }),
+      };
+      const dispatchA = new ErpDispatchService(conn.db, bizA.workerContext, {
+        configKey: bizA.configKey,
+        url: bizA.endpointOrigin,
+        adminToken: bizA.adminToken,
+        transport: req => bizA.erp.handle(req),
+      });
+      const pipelineA = new CompilerPipeline(conn.db, gatewayA, dispatchA, bizA.workerContext);
+      const targets: ErpTargetBinding[] = [
+        bizA.target,
+        bizB.target,
+        { workspaceId: bizA.workspaceId, erpDestinationId: altDestId, configKey: 'MELI-QA-ALT', url: altOrigin, adminToken: bizA.adminToken + 'x', webhookSecret: bizA.webhookSecret + 'x' },
+      ];
+      const connRuntime = new ConnectionRuntime(conn.db, new ConnectionsService(conn.db), [pipelineA], targets);
+      const app = createApp({
+        db: conn.db,
+        runtime: {
+          pipelines: [pipelineA],
+          erpTargets: targets,
+          connectionRuntime: connRuntime,
+          adminToken: 'hub-operator-token-min-32-chars-qa-test',
+          webhookSecret: bizA.webhookSecret,
+          erpUrl: bizA.endpointOrigin,
+          mockAdminToken: bizA.adminToken,
+        },
+      });
+
+      const reconcilePromise = executeFencedErpReconciliation(conn.db, bizA.workspaceId, bizA.erpDestinationId, async (payload) => {
+        enteredRemote();
+        await remoteGate;
+        return remoteReconcileOnMock(bizA.erp, bizA.adminToken, payload);
+      });
+
+      await remoteEntered;
+
+      // Confirma que a Fase 1 JÁ comitou (sem transação SQL aberta esperando HTTP!) porque outra sessão vê o lease gravado imediatamente sem bloquear leituras.
+      const [leasedDest] = await conn.db.select().from(erpDestinations).where(eq(erpDestinations.id, bizA.erpDestinationId));
+      expect(leasedDest!.reconcileLeaseToken).not.toBeNull();
+      expect(leasedDest!.reconcileLeaseUntil!.getTime()).toBeGreaterThan(Date.now());
+
+      // Todas as tentativas de iniciar trabalho em bizA durante a janela HTTP falham fechado com 409 ERP_WORK_IN_PROGRESS:
+      const candidateOrder = makeCanonicalOrder(bizA.sku, 1, '3990001');
+      await expect(new OrderIngestionService(conn.db, { workspaceId: bizA.workspaceId, connectionId: bizA.connectionId }).ingest(candidateOrder, { race: true }))
+        .rejects.toMatchObject({ status: 409, code: 'ERP_WORK_IN_PROGRESS' });
+
+      await expect(new InventoryService(conn.db, { workspaceId: bizA.workspaceId }).reserveStock(bizA.productId, 1, Bun.randomUUIDv7()))
+        .rejects.toMatchObject({ status: 409, code: 'ERP_WORK_IN_PROGRESS' });
+
+      await expect(new InventoryService(conn.db, { workspaceId: bizA.workspaceId, erpDestinationId: bizA.erpDestinationId }).restock(bizA.productId, 2, crypto.randomUUID()))
+        .rejects.toMatchObject({ status: 409, code: 'ERP_WORK_IN_PROGRESS' });
+
+      const rawStockWebhook = JSON.stringify({ movementId: crypto.randomUUID(), sku: bizA.sku, quantity: 2 });
+      const webhookStockRes = await app.handle(new Request(`http://localhost/api/webhooks/erp-stock/${bizA.erpDestinationId}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-erp-signature': signInternalBody(rawStockWebhook, bizA.webhookSecret) },
+        body: rawStockWebhook,
+      }));
+      expect(webhookStockRes.status).toBe(409);
+      expect((await webhookStockRes.json() as { error: { code: string } }).error.code).toBe('ERP_WORK_IN_PROGRESS');
+
+      const webhookMeliRes = await app.handle(new Request('http://localhost/api/webhooks/meli', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ topic: 'orders_v2', resource: '/orders/3990001', user_id: Number(bizA.sellerId), application_id: 777888, sent: new Date().toISOString() }),
+      }));
+      expect(webhookMeliRes.status).toBe(409);
+      expect((await webhookMeliRes.json() as { error: { code: string } }).error.code).toBe('ERP_WORK_IN_PROGRESS');
+
+      await expect(pipelineA.runOnce()).rejects.toMatchObject({ status: 409, code: 'ERP_WORK_IN_PROGRESS' });
+      await expect(dispatchA.dispatch(Bun.randomUUIDv7())).rejects.toMatchObject({ status: 409, code: 'ERP_WORK_IN_PROGRESS' });
+      await expect(dispatchA.finalize(Bun.randomUUIDv7())).rejects.toMatchObject({ status: 409, code: 'ERP_WORK_IN_PROGRESS' });
+      await expect(connRuntime.selectErp({ workspaceId: bizA.workspaceId }, altDestId)).rejects.toMatchObject({ status: 409, code: 'ERP_WORK_IN_PROGRESS' });
+
+      // Nenhuma mutação vazou para SQL em bizA:
+      expect(await conn.db.select().from(canonicalOrders).where(eq(canonicalOrders.workspaceId, bizA.workspaceId))).toHaveLength(0);
+      expect(await conn.db.select().from(pipelineJobs).where(eq(pipelineJobs.workspaceId, bizA.workspaceId))).toHaveLength(0);
+      const [prodADuring] = await conn.db.select().from(products).where(eq(products.id, bizA.productId));
+      expect(prodADuring).toMatchObject({ currentStock: 5, reservedStock: 0 });
+
+      // Enquanto bizA está com lease ativo, bizB ingere pedidos normalmente sem qualquer bloqueio:
+      const orderB = makeCanonicalOrder(bizB.sku, 1, '3999002');
+      const ingestB = await new OrderIngestionService(conn.db, { workspaceId: bizB.workspaceId, connectionId: bizB.connectionId }).ingest(orderB, { ok: true });
+      expect(ingestB.status).toBe(201);
+
+      // Libera o HTTP de reconciliação de bizA -> lease é limpo e novas operações em bizA voltam a funcionar imediatamente!
+      releaseRemote();
+      const finishedRec = await reconcilePromise;
+      expect(finishedRec.result.status).toBe('RECONCILIADO');
+
+      const [clearedDest] = await conn.db.select().from(erpDestinations).where(eq(erpDestinations.id, bizA.erpDestinationId));
+      expect(clearedDest!.reconcileLeaseToken).toBeNull();
+      expect(clearedDest!.reconcileLeaseUntil).toBeNull();
+
+      const ingestAAfter = await new OrderIngestionService(conn.db, { workspaceId: bizA.workspaceId, connectionId: bizA.connectionId }).ingest(candidateOrder, { after: true });
+      expect(ingestAAfter.status).toBe(201);
+    } finally {
+      if (prevAllowed === undefined) delete process.env.ERP_ALLOWED_ORIGINS;
+      else process.env.ERP_ALLOWED_ORIGINS = prevAllowed;
+    }
+  });
+
+  test('BUG-1B (PostgreSQL jsonb real): despacho -> ajuste ERP_SYNC -> reconcile no ERP vivo -> replay idempotente -> restart -> reconcile -> replay de pedido e ajuste sem dupla baixa/reposição e sem vazar PII', async () => {
+    const prevAllowed = process.env.ERP_ALLOWED_ORIGINS;
+    const biz = await seedProvisionedBusiness('bug1b', '920000301');
+    process.env.ERP_ALLOWED_ORIGINS = biz.endpointOrigin;
+
+    try {
+      const app = createApp({
+        db: conn.db,
+        runtime: {
+          erpTargets: [biz.target],
+          adminToken: 'hub-operator-token-min-32-chars-qa-test',
+          webhookSecret: biz.webhookSecret,
+          erpUrl: biz.endpointOrigin,
+          mockAdminToken: biz.adminToken,
+        },
+      });
+      // Reconecta o Mock ERP ao handler real do Hub para entregar o callback de ajuste ERP_SYNC.
+      const liveErp = createMockErp({
+        adminToken: biz.adminToken,
+        webhookSecret: biz.webhookSecret,
+        hubWebhookUrl: `http://localhost/api/webhooks/erp-stock/${biz.erpDestinationId}`,
+        warehouse: new Map([[biz.sku, 5]]),
+        chaos: { minMs: 0, maxMs: 0, failureRate: 0 },
+        sleep: async () => {},
+        transport: (input, init) => app.handle(new Request(String(input), init)),
+      });
+
+      const order = makeCanonicalOrder(biz.sku, 1, '4990001');
+      await new OrderIngestionService(conn.db, { workspaceId: biz.workspaceId, connectionId: biz.connectionId }).ingest(order, { raw: true });
+      const emitted = emitCanonicalOrderToLegacyErp(order, `oh:${biz.workspaceId}:${biz.connectionId}:${order.externalOrderId}`);
+      await conn.db.insert(erpDispatches).values({
+        workspaceId: biz.workspaceId,
+        erpDestinationId: biz.erpDestinationId,
+        externalIdempotencyKey: emitted.codigo_pedido,
+        orderId: order.id,
+        payload: jsonValue(emitted),
+      });
+
+      const dispatchSvc = new ErpDispatchService(conn.db, biz.workerContext, {
+        configKey: biz.configKey,
+        url: biz.endpointOrigin,
+        adminToken: biz.adminToken,
+        transport: req => liveErp.handle(req),
+        sleep: async () => {},
+        random: () => 0,
+      });
+      await dispatchSvc.dispatch(order.id);
+
+      // Confirma que o PostgreSQL jsonb reordenou as chaves fisicamente no banco (ex.: uf_entrega antes de codigo_pedido), mas hashLegacyErpOrder é idêntico!
+      const rawJsonbRows = await conn.client<{ raw_text: string }[]>`
+        SELECT payload::text AS raw_text FROM erp_dispatches WHERE order_id = ${order.id}
+      `;
+      expect(rawJsonbRows[0]!.raw_text.startsWith('{"codigo_pedido"')).toBe(false);
+      const [storedDispatch] = await conn.db.select().from(erpDispatches).where(eq(erpDispatches.orderId, order.id));
+      expect(hashLegacyErpOrder(storedDispatch!.payload)).toBe(hashLegacyErpOrder(emitted));
+
+      // Aplica também uma reposição física ERP_SYNC (+2: saldo 4 -> 6) via Mock ERP -> webhook Hub.
+      const movementId = crypto.randomUUID();
+      const adjustRes = await liveErp.handle(new Request('http://localhost/api/v1/erp/stock/adjust', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${biz.adminToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ movementId, sku: biz.sku, delta: 2 }),
+      }));
+      expect(adjustRes.status).toBe(200);
+      expect((await adjustRes.json() as { notificationDelivered: boolean }).notificationDelivered).toBe(true);
+      expect((await conn.db.select().from(products).where(eq(products.id, biz.productId)))[0]!.currentStock).toBe(6);
+
+      // 1. Reconcile no Mock ERP VIVO (que já tem o recibo e o ajuste em memória) sucede com 200 (sem 409 ERP_RECONCILIATION_CONFLICT)!
+      const liveRec = await executeFencedErpReconciliation(conn.db, biz.workspaceId, biz.erpDestinationId, p =>
+        remoteReconcileOnMock(liveErp, biz.adminToken, p));
+      expect(liveRec.result.status).toBe('RECONCILIADO');
+
+      // Replay idempotente no ERP vivo (tanto com objeto do emitter quanto com objeto vindo do jsonb) retorna 200 duplicate: true!
+      for (const candidateBody of [emitted, storedDispatch!.payload]) {
+        const replayLive = await liveErp.handle(new Request('http://localhost/api/legacy/orders', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${biz.adminToken}`, 'content-type': 'application/json' },
+          body: JSON.stringify(candidateBody),
+        }));
+        expect(replayLive.status).toBe(200);
+        expect(await replayLive.json()).toEqual({ status: 'SUCESSO', protocoloErp: storedDispatch!.protocol!, duplicate: true });
+      }
+
+      // 2. Simula restart do container Mock ERP (volta a warehouse = 5, 0 recibos, 0 ajustes) -> reconcile -> replay de pedido e de ajuste!
+      let postRestartWebhooks = 0;
+      const restartedErp = createMockErp({
+        adminToken: biz.adminToken,
+        webhookSecret: biz.webhookSecret,
+        hubWebhookUrl: `http://localhost/api/webhooks/erp-stock/${biz.erpDestinationId}`,
+        warehouse: new Map([[biz.sku, 5]]),
+        chaos: { minMs: 0, maxMs: 0, failureRate: 0 },
+        sleep: async () => {},
+        transport: async () => { postRestartWebhooks++; return new Response('{}', { status: 200 }); },
+      });
+
+      const restartRec = await executeFencedErpReconciliation(conn.db, biz.workspaceId, biz.erpDestinationId, p =>
+        remoteReconcileOnMock(restartedErp, biz.adminToken, p));
+      expect(restartRec.result).toMatchObject({ status: 'RECONCILIADO', warehouse: { [biz.sku]: 6 } });
+      expect(postRestartWebhooks).toBe(0);
+
+      // Replay do mesmo pedido após restart + reconcile retorna 200 duplicate: true com protocolo original e mantém saldo 6!
+      const replayOrder = await restartedErp.handle(new Request('http://localhost/api/legacy/orders', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${biz.adminToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify(emitted),
+      }));
+      expect(replayOrder.status).toBe(200);
+      expect(await replayOrder.json()).toEqual({ status: 'SUCESSO', protocoloErp: storedDispatch!.protocol!, duplicate: true });
+
+      // Replay do mesmo ajuste histórico (movementId) após restart + reconcile NÃO soma +2 novamente nem reenvia callback!
+      const replayAdjust = await restartedErp.handle(new Request('http://localhost/api/v1/erp/stock/adjust', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${biz.adminToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ movementId, sku: biz.sku, delta: 2 }),
+      }));
+      expect(replayAdjust.status).toBe(200);
+      expect(await replayAdjust.json()).toMatchObject({ saldoAtual: 6, notificationDelivered: true });
+      expect(postRestartWebhooks).toBe(0);
+
+      const finalInv = await (await restartedErp.handle(new Request('http://localhost/api/v1/erp/inventory', {
+        headers: { authorization: `Bearer ${biz.adminToken}` },
+      }))).json() as { warehouse: Record<string, number> };
+      expect(finalInv.warehouse[biz.sku]).toBe(6);
+
+      // Conteúdo realmente alterado para o mesmo codigo_pedido continua rejeitado com 409 sem expor CPF/CEP!
+      const mutated = decodeLegacyErpOrder({
+        ...emitted,
+        valor_total: 20,
+        itens_pedido: [{ codigo_sku: biz.sku, quantidade: 2, preco_unitario: 10 }],
+      });
+      const conflictRes = await restartedErp.handle(new Request('http://localhost/api/legacy/orders', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${biz.adminToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify(mutated),
+      }));
+      expect(conflictRes.status).toBe(409);
+      const conflictText = await conflictRes.text();
+      expect(conflictText).not.toContain('12345678901');
+      expect(conflictText).not.toContain('01310100');
+      expect(JSON.parse(conflictText)).toMatchObject({ error: { code: 'ERP_IDEMPOTENCY_CONFLICT' } });
+    } finally {
+      if (prevAllowed === undefined) delete process.env.ERP_ALLOWED_ORIGINS;
+      else process.env.ERP_ALLOWED_ORIGINS = prevAllowed;
+    }
+  });
+
+  test('FINDING-3: mapping com syncEnabled="N" resolve pedidos de entrada normalmente sem chamar updateStock, bloqueia IDs sintéticos em conexão oficial e syncEnabled="Y" publica saldo', async () => {
+    const prevAllowed = process.env.ERP_ALLOWED_ORIGINS;
+    const bizNoSync = await seedProvisionedBusiness('nosync', '920000401');
+    const bizSync = await seedProvisionedBusiness('yessync', '920000402');
+    process.env.ERP_ALLOWED_ORIGINS = `${bizNoSync.endpointOrigin},${bizSync.endpointOrigin}`;
+
+    try {
+      const itemNoSync = 'MLB5566778801';
+      const itemSync = 'MLB5566778802';
+
+      // Cadastra mapping real com syncEnabled = 'N' + um registro legado sintético sandbox-* / MLB1234567890 para provar filtragem segura.
+      await conn.db.insert(spokeMappings).values([
+        {
+          workspaceId: bizNoSync.workspaceId,
+          connectionId: bizNoSync.connectionId,
+          productId: bizNoSync.productId,
+          marketplace: 'MERCADO_LIVRE',
+          externalItemId: itemNoSync,
+          syncEnabled: 'N',
+        },
+        {
+          workspaceId: bizNoSync.workspaceId,
+          connectionId: bizNoSync.connectionId,
+          productId: bizNoSync.productId,
+          marketplace: 'MERCADO_LIVRE',
+          externalItemId: 'sandbox-mercado_livre-1',
+          syncEnabled: 'N',
+        },
+        {
+          workspaceId: bizNoSync.workspaceId,
+          connectionId: bizNoSync.connectionId,
+          productId: bizNoSync.productId,
+          marketplace: 'MERCADO_LIVRE',
+          externalItemId: 'MLB1234567890',
+          syncEnabled: 'N',
+        },
+        {
+          workspaceId: bizSync.workspaceId,
+          connectionId: bizSync.connectionId,
+          productId: bizSync.productId,
+          marketplace: 'MERCADO_LIVRE',
+          externalItemId: itemSync,
+          syncEnabled: 'Y',
+        },
+      ]);
+
+      function buildPipelineFor(biz: Awaited<ReturnType<typeof seedProvisionedBusiness>>, itemId: string, orderIdNum: number) {
+        const updateStockCalls: number[] = [];
+        const rawOrder = {
+          ...structuredClone(enriched.order),
+          id: String(orderIdNum),
+          seller: { id: Number(biz.sellerId) },
+          buyer: { ...structuredClone(enriched.order.buyer), email: 'comprador.qa@example.invalid' },
+          total_amount: '10.00',
+          order_items: [{
+            item: { id: itemId, title: DEFAULT_TASK018_SCENARIO.product.title, variation_id: null, seller_sku: biz.sku },
+            quantity: 1,
+            unit_price: '10.00',
+            currency_id: 'BRL',
+          }],
+        };
+        const rawBilling = structuredClone(enriched.billingInfo);
+        rawBilling.seller.cust_id = Number(biz.sellerId);
+        const rawShipment = structuredClone(enriched.shipment);
+
+        const client = new MeliClient({
+          clientId: '777888999',
+          clientSecret: 'test-secret',
+          expectedSellerId: biz.sellerId,
+          initialTokens: { accessToken: 'tok', refreshToken: 'ref', userId: biz.sellerId, expiresAt: Date.now() + 3_600_000 },
+          transport: async (request) => {
+            const url = new URL(request.url);
+            if (url.pathname === '/users/me') return Response.json({ id: Number(biz.sellerId), site_id: 'MLB', tags: ['test_user'] });
+            if (url.pathname === `/orders/${orderIdNum}`) return Response.json(rawOrder);
+            if (url.pathname.startsWith('/orders/billing-info/')) return Response.json(rawBilling);
+            if (url.pathname.startsWith('/shipments/')) return Response.json(rawShipment);
+            if (url.pathname === `/items/${itemId}` && request.method === 'GET') {
+              return Response.json({ id: itemId, seller_id: Number(biz.sellerId) });
+            }
+            if (url.pathname === `/items/${itemId}` && request.method === 'PUT') {
+              const b = await request.json() as { available_quantity: number };
+              updateStockCalls.push(b.available_quantity);
+              return Response.json({ id: itemId, available_quantity: b.available_quantity });
+            }
+            return new Response('{}', { status: 404 });
+          },
+        });
+        const gateway = new MeliGateway(client, '777888999', biz.sellerId);
+        const dispatch = new ErpDispatchService(conn.db, biz.workerContext, {
+          configKey: biz.configKey,
+          url: biz.endpointOrigin,
+          adminToken: biz.adminToken,
+          transport: req => biz.erp.handle(req),
+          sleep: async () => {},
+          random: () => 0,
+        });
+        const pipeline = new CompilerPipeline(conn.db, gateway, dispatch, biz.workerContext);
+        return { pipeline, updateStockCalls, orderIdNum };
+      }
+
+      // 1. syncEnabled = 'N' resolve o pedido MLB5566778801 -> SKU-MELI-TESTE-01 (4/0/4 + ERP confirmado) com ZERO chamadas updateStock!
+      const noSyncHarness = buildPipelineFor(bizNoSync, itemNoSync, 2770000001);
+      const enqNoSync = await noSyncHarness.pipeline.enqueue({
+        topic: 'orders_v2',
+        resource: `/orders/${noSyncHarness.orderIdNum}`,
+        user_id: Number(bizNoSync.sellerId),
+        application_id: 777888999,
+        sent: '2026-11-17T23:00:00.000Z',
+      });
+      expect(await noSyncHarness.pipeline.runOnce()).toBe(true);
+      const [jobNoSync] = await conn.db.select().from(pipelineJobs).where(eq(pipelineJobs.id, enqNoSync.processingId));
+      expect(jobNoSync!.state).toBe('SUCCEEDED');
+      expect(jobNoSync!.outcome).toBe('CREATED');
+      expect(noSyncHarness.updateStockCalls).toEqual([]);
+
+      const [prodNoSync] = await conn.db.select().from(products).where(eq(products.id, bizNoSync.productId));
+      expect(prodNoSync).toMatchObject({ currentStock: 4, reservedStock: 0, safetyStock: 0 });
+      const [mapNoSync] = await conn.db.select().from(spokeMappings).where(and(eq(spokeMappings.workspaceId, bizNoSync.workspaceId), eq(spokeMappings.externalItemId, itemNoSync)));
+      expect(mapNoSync!.lastSyncedAt).toBeNull();
+      expect(mapNoSync!.lastSyncQuantity).toBeNull();
+
+      // 2. Pedido apontando para MLB1234567890 na conexão oficial continua sendo rejeitado com UNMAPPED_SPOKE_SKU!
+      const syntheticHarness = buildPipelineFor(bizNoSync, 'MLB1234567890', 2770000002);
+      const enqSynth = await syntheticHarness.pipeline.enqueue({
+        topic: 'orders_v2',
+        resource: `/orders/${syntheticHarness.orderIdNum}`,
+        user_id: Number(bizNoSync.sellerId),
+        application_id: 777888999,
+        sent: '2026-11-17T23:01:00.000Z',
+      });
+      expect(await syntheticHarness.pipeline.runOnce()).toBe(true);
+      const [jobSynth] = await conn.db.select().from(pipelineJobs).where(eq(pipelineJobs.id, enqSynth.processingId));
+      expect(jobSynth!.state).toBe('FAILED');
+      expect(jobSynth!.errorCode).toBe('UNMAPPED_SPOKE_SKU');
+
+      // 3. syncEnabled = 'Y' continua resolvendo o pedido E publicando updateStock(4)!
+      const yesSyncHarness = buildPipelineFor(bizSync, itemSync, 2770000003);
+      const enqYesSync = await yesSyncHarness.pipeline.enqueue({
+        topic: 'orders_v2',
+        resource: `/orders/${yesSyncHarness.orderIdNum}`,
+        user_id: Number(bizSync.sellerId),
+        application_id: 777888999,
+        sent: '2026-11-17T23:02:00.000Z',
+      });
+      expect(await yesSyncHarness.pipeline.runOnce()).toBe(true);
+      const [jobYesSync] = await conn.db.select().from(pipelineJobs).where(eq(pipelineJobs.id, enqYesSync.processingId));
+      expect(jobYesSync!.state).toBe('SUCCEEDED');
+      expect(yesSyncHarness.updateStockCalls).toEqual([4]);
+      const [mapYesSync] = await conn.db.select().from(spokeMappings).where(and(eq(spokeMappings.workspaceId, bizSync.workspaceId), eq(spokeMappings.externalItemId, itemSync)));
+      expect(mapYesSync!.lastSyncQuantity).toBe(4);
+    } finally {
+      if (prevAllowed === undefined) delete process.env.ERP_ALLOWED_ORIGINS;
+      else process.env.ERP_ALLOWED_ORIGINS = prevAllowed;
+    }
+  });
+
+  test('Migration 0009 -> 0010 preserva registros existentes em erp_destinations e valida check constraint do par de lease', async () => {
+    const tempDbName = `omnihub_mig0010_verify_${crypto.randomUUID().replaceAll('-', '').slice(0, 10)}`;
+    const files = (await readdir(migrationsDir)).filter(f => f.endsWith('.sql')).sort();
+    const pre0010 = files.filter(f => !f.startsWith('0010_'));
+    const mig0010 = files.find(f => f.startsWith('0010_'));
+    expect(mig0010).toBeDefined();
+
+    await conn.client.unsafe(`CREATE DATABASE "${tempDbName}"`);
+    const baseUrl = new URL(requireTestDatabaseUrl(testDatabaseUrl!, process.env.DATABASE_URL));
+    baseUrl.pathname = `/${tempDbName}`;
+    const migConn = createDatabase(baseUrl.toString(), 2);
+    try {
+      for (const file of pre0010) {
+        const content = await readFile(`${migrationsDir}/${file}`, 'utf8');
+        for (const stmt of content.split('--> statement-breakpoint')) {
+          if (stmt.trim()) await migConn.client.unsafe(stmt);
+        }
+      }
+      const userId = crypto.randomUUID();
+      const wsId = crypto.randomUUID();
+      const destId = crypto.randomUUID();
+      await migConn.client.unsafe(`INSERT INTO users (id, name, email, password_hash) VALUES ('${userId}', 'Mig User', 'mig0010@example.invalid', 'hash')`);
+      await migConn.client.unsafe(`INSERT INTO workspaces (id, owner_id, kind, name) VALUES ('${wsId}', '${userId}', 'ACCOUNT', 'Mig Test')`);
+      await migConn.client.unsafe(`INSERT INTO erp_destinations (id, workspace_id, config_key, endpoint_origin, state) VALUES ('${destId}', '${wsId}', 'MIG-KEY', 'http://mock-erp-mig:3002', 'ACTIVE')`);
+
+      const mig0010Sql = await readFile(`${migrationsDir}/${mig0010!}`, 'utf8');
+      for (const stmt of mig0010Sql.split('--> statement-breakpoint')) {
+        if (stmt.trim()) await migConn.client.unsafe(stmt);
+      }
+
+      const rows = await migConn.client.unsafe<{ id: string; reconcile_lease_token: string | null; reconcile_lease_until: Date | null }[]>(
+        `SELECT id, reconcile_lease_token, reconcile_lease_until FROM erp_destinations WHERE id = '${destId}'`,
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.reconcile_lease_token).toBeNull();
+      expect(rows[0]!.reconcile_lease_until).toBeNull();
+
+      // Check constraint erp_destinations_reconcile_lease_pair rejeita token sem until e until sem token!
+      let tokenOnlyRejected = false;
+      try {
+        await migConn.client.unsafe(`UPDATE erp_destinations SET reconcile_lease_token = '${crypto.randomUUID()}', reconcile_lease_until = NULL WHERE id = '${destId}'`);
+      } catch {
+        tokenOnlyRejected = true;
+      }
+      expect(tokenOnlyRejected).toBe(true);
+
+      let untilOnlyRejected = false;
+      try {
+        await migConn.client.unsafe(`UPDATE erp_destinations SET reconcile_lease_token = NULL, reconcile_lease_until = now() + interval '30 seconds' WHERE id = '${destId}'`);
+      } catch {
+        untilOnlyRejected = true;
+      }
+      expect(untilOnlyRejected).toBe(true);
+    } finally {
+      await migConn.client.end();
+      await conn.client.unsafe(`DROP DATABASE IF EXISTS "${tempDbName}"`);
+    }
+  });
+});

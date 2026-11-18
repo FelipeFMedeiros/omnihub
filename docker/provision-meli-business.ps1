@@ -55,8 +55,18 @@ if ($ReportPath) {
 
 $config = Resolve-RepoFile $ConfigPath
 $dockerSettings = Read-KeyValues $config
-if (!$dockerSettings['DOCKER_PRIVATE_DIR']) { throw 'DOCKER_PRIVATE_DIR is required in Docker config.' }
-$private = Resolve-RepoFile $dockerSettings['DOCKER_PRIVATE_DIR']
+$rawPrivateDir = if ($env:DOCKER_PRIVATE_DIR) { $env:DOCKER_PRIVATE_DIR } else { $dockerSettings['DOCKER_PRIVATE_DIR'] }
+if (!$rawPrivateDir) { throw 'DOCKER_PRIVATE_DIR is required in Docker config or environment.' }
+$private = Resolve-RepoFile $rawPrivateDir
+$effectiveProject = if ($ProjectName) {
+  $ProjectName
+} elseif ($env:COMPOSE_PROJECT_NAME) {
+  $env:COMPOSE_PROJECT_NAME
+} elseif ($dockerSettings['COMPOSE_PROJECT_NAME']) {
+  $dockerSettings['COMPOSE_PROJECT_NAME']
+} else {
+  'omnihub-task015'
+}
 $runtimePath = Join-Path $private 'runtime.env'
 $targetsPath = Join-Path $private 'erp-targets.json'
 $keyringPath = Join-Path $private 'connection-keys.json'
@@ -107,10 +117,36 @@ foreach ($other in @($existingTargets | Where-Object { $_.workspaceId -cne $Work
   }
 }
 
-$composeBase = @('compose', '--env-file', $config)
-if ($ProjectName) { $composeBase += @('-p', $ProjectName) }
+$composeBase = @('compose', '--env-file', $config, '-p', $effectiveProject)
 $composeIntegrated = Join-Path $PSScriptRoot 'compose.integrated.yml'
 $composeMeliErp = Join-Path $PSScriptRoot 'compose.meli-erp.yml'
+
+# Inspect running app container image so compose.integrated.yml and compose.meli-erp.yml stay strictly aligned with OMNIHUB_IMAGE/active app image.
+$prevPrefApp = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$appCidRaw = (& docker ps --filter "label=com.docker.compose.project=$effectiveProject" --filter "label=com.docker.compose.service=app" --format '{{.ID}}' 2>&1 | Out-String)
+$appPsExit = $LASTEXITCODE
+$ErrorActionPreference = $prevPrefApp
+if ($appPsExit -ne 0) { throw "Failed to inspect running app container for project '$effectiveProject': $($appCidRaw.Trim())" }
+$appCids = @($appCidRaw -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($appCids.Count -ne 1) { throw "Expected exactly 1 running 'app' container in project '$effectiveProject' (found $($appCids.Count))." }
+$runningAppInspect = ((& docker inspect $appCids[0] 2>&1 | Out-String) | ConvertFrom-Json)[0]
+$runningAppImageId = [string]$runningAppInspect.Image
+$runningAppConfigImage = [string]$runningAppInspect.Config.Image
+$configuredOmnihubImage = if ($env:OMNIHUB_IMAGE) { $env:OMNIHUB_IMAGE } elseif ($dockerSettings['OMNIHUB_IMAGE']) { $dockerSettings['OMNIHUB_IMAGE'] } else { '' }
+if ($configuredOmnihubImage) {
+  $prevPrefImg = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  $selectedImgId = (& docker image inspect --format '{{.Id}}' $configuredOmnihubImage 2>&1 | Out-String).Trim()
+  $selectedImgExit = $LASTEXITCODE
+  $ErrorActionPreference = $prevPrefImg
+  if ($selectedImgExit -ne 0 -or $selectedImgId -cne $runningAppImageId) {
+    throw "Selected OMNIHUB_IMAGE ('$configuredOmnihubImage') does not match the image running in '$($runningAppInspect.Name.TrimStart('/'))' ('$runningAppConfigImage' / $runningAppImageId). Recreate app with the selected image first."
+  }
+  $effectiveOmnihubImage = $configuredOmnihubImage
+} else {
+  $effectiveOmnihubImage = if ($runningAppConfigImage) { $runningAppConfigImage } else { $runningAppImageId }
+}
 
 function Invoke-ProvisionScript([string]$ModeFlag) {
   $scriptArgs = @(
@@ -160,6 +196,9 @@ if (!$Apply) {
   $dryReport = [ordered]@{
     timestamp = [DateTime]::UtcNow.ToString('o')
     mode = 'DRY_RUN'
+    projectName = $effectiveProject
+    effectiveOmnihubImage = $effectiveOmnihubImage
+    runningAppImageId = $runningAppImageId
     databasePlan = $plan
     files = [ordered]@{
       existingTargetsCount = $existingTargets.Count
@@ -273,28 +312,37 @@ $tmpState = "$statePath.tmp"
 Move-Item -LiteralPath $tmpState -Destination $statePath -Force
 
 # Start dedicated mock-erp-meli ONLY if not already running and healthy (never wipe in-memory state on repeat).
+# Explicitly propagate $effectiveOmnihubImage so compose.integrated.yml and compose.meli-erp.yml never fall back to stale defaults.
 $composeBoth = $composeBase + @('-f', $composeIntegrated, '-f', $composeMeliErp)
 $psIdArgs = $composeBoth + @('ps', '-q', 'mock-erp-meli')
 $existingContainerId = (& docker @psIdArgs 2>$null | Out-String).Trim()
 $mockStartedNow = $false
 $mockAlreadyHealthy = $false
-if ($existingContainerId) {
-  $healthState = (& docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' $existingContainerId 2>$null | Out-String).Trim()
-  if ($healthState -eq 'healthy') { $mockAlreadyHealthy = $true }
-}
-if (!$mockAlreadyHealthy) {
-  $upMockArgs = $composeBoth + @('up', '-d', '--no-deps', '--wait', 'mock-erp-meli')
-  & docker @upMockArgs | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw 'Failed to start dedicated mock-erp-meli service.' }
-  $mockStartedNow = $true
-}
+$prevEnvOmnihubImage = $env:OMNIHUB_IMAGE
+$hadEnvOmnihubImage = Test-Path Env:OMNIHUB_IMAGE
+try {
+  $env:OMNIHUB_IMAGE = $effectiveOmnihubImage
+  if ($existingContainerId) {
+    $healthState = (& docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' $existingContainerId 2>$null | Out-String).Trim()
+    if ($healthState -eq 'healthy') { $mockAlreadyHealthy = $true }
+  }
+  if (!$mockAlreadyHealthy) {
+    $upMockArgs = $composeBoth + @('up', '-d', '--no-deps', '--wait', 'mock-erp-meli')
+    & docker @upMockArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to start dedicated mock-erp-meli service.' }
+    $mockStartedNow = $true
+  }
 
-$appRecreated = $false
-if ($targetsChanged -or $runtimeChanged) {
-  $recreateAppArgs = $composeBoth + @('up', '-d', '--no-deps', '--force-recreate', '--wait', 'app')
-  & docker @recreateAppArgs | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw 'Failed to recreate app with updated ERP targets/allowed origins.' }
-  $appRecreated = $true
+  $appRecreated = $false
+  if ($targetsChanged -or $runtimeChanged) {
+    $recreateAppArgs = $composeBoth + @('up', '-d', '--no-deps', '--force-recreate', '--wait', 'app')
+    & docker @recreateAppArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to recreate app with updated ERP targets/allowed origins.' }
+    $appRecreated = $true
+  }
+} finally {
+  if ($hadEnvOmnihubImage) { $env:OMNIHUB_IMAGE = $prevEnvOmnihubImage }
+  else { Remove-Item Env:OMNIHUB_IMAGE -ErrorAction SilentlyContinue }
 }
 
 if ((Get-FileHash -LiteralPath $keyringPath -Algorithm SHA256).Hash -cne $keyringHashBefore) {
@@ -309,6 +357,9 @@ $coherence = $coherenceOut | ConvertFrom-Json
 $applyReport = [ordered]@{
   timestamp = [DateTime]::UtcNow.ToString('o')
   mode = 'APPLY'
+  projectName = $effectiveProject
+  effectiveOmnihubImage = $effectiveOmnihubImage
+  runningAppImageId = $runningAppImageId
   databaseResult = $applied
   runtimeActions = [ordered]@{
     preservedOtherTargetsCount = $preservedOtherCount

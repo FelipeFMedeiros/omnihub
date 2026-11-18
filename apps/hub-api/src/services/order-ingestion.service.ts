@@ -1,4 +1,4 @@
-import { requireConnection, type OrderContext } from './context';
+import { assertWorkspaceNotReconciling, requireConnection, type OrderContext } from './context';
 import { isCanonicalOrder, type CanonicalOrder, type MarketplaceSource } from '@omnihub/canonical-ir';
 import { canonicalOrders, erpDispatches, inventoryLedger, products, type Database, type JsonValue } from '@omnihub/database';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
@@ -35,6 +35,7 @@ export class OrderIngestionService {
     try {
       return await inTransaction(this.db, async (tx): Promise<IngestionResult> => {
         await requireConnection(tx, this.context, order.source);
+        await assertWorkspaceNotReconciling(tx, this.context);
         const [inserted] = await tx.insert(canonicalOrders).values({
           workspaceId: this.context.workspaceId, connectionId: this.context.connectionId, id: order.id, source: order.source, externalOrderId: order.externalOrderId,
           createdAt: order.createdAt, status: order.status, totalAmountCents: order.totalAmountCents,
@@ -74,6 +75,7 @@ export class OrderIngestionService {
   async cancel(source: MarketplaceSource, externalOrderId: string): Promise<IngestionResult> {
     return inTransaction(this.db, async (tx): Promise<IngestionResult> => {
       await requireConnection(tx, this.context, source);
+      await assertWorkspaceNotReconciling(tx, this.context);
       const [order] = await tx.select().from(canonicalOrders).where(and(
         this.scope(), eq(canonicalOrders.source, source), eq(canonicalOrders.externalOrderId, externalOrderId),
       )).for('update');

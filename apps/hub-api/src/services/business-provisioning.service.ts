@@ -1,21 +1,22 @@
-import { createHash } from 'node:crypto';
 import {
+  canonicalOrders,
   connectionCredentials,
   connections,
   erpDestinations,
   erpDispatches,
   inventoryLedger,
+  pipelineJobs,
   products,
   users,
   workspaces,
   type Database,
 } from '@omnihub/database';
-import { decodeLegacyErpOrder } from '@omnihub/marketplace-adapters';
-import { and, asc, eq, or } from 'drizzle-orm';
+import { decodeLegacyErpOrder, hashLegacyErpOrder } from '@omnihub/marketplace-adapters';
+import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { approvedErpOrigin } from '../config/erp-target';
 import { validateTargetBindings, type ErpTargetBinding } from '../config/runtime';
 import { HubError } from '../errors';
-import { inTransaction } from './transaction';
+import { inTransaction, type Transaction } from './transaction';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_INTEGER = 2_147_483_647;
@@ -424,8 +425,31 @@ export interface ErpReconciliationReceipt {
   readonly confirmedAt: string;
 }
 
+export interface ErpReconciliationAdjustment {
+  readonly movementId: string;
+  readonly sku: string;
+  readonly delta: number;
+  readonly balance: number;
+}
+
+export interface ErpReconciliationPayload {
+  readonly warehouse: Readonly<Record<string, number>>;
+  readonly receipts: readonly ErpReconciliationReceipt[];
+  readonly adjustments: readonly ErpReconciliationAdjustment[];
+}
+
+export interface WorkspaceReconcileActivity {
+  readonly reservedUnits: number;
+  readonly openOrdersCount: number;
+  readonly activeJobsCount: number;
+  readonly pendingOrUnfinalizedDispatchesCount: number;
+  readonly activeReconcileLease: boolean;
+}
+
 export interface HubErpCoherenceReport {
   readonly coherent: boolean;
+  readonly quiescent: boolean;
+  readonly activeWork: WorkspaceReconcileActivity;
   readonly workspaceId: string;
   readonly erpDestinationId: string;
   readonly products: readonly {
@@ -440,9 +464,126 @@ export interface HubErpCoherenceReport {
   readonly unexpectedWarehouseSkus: readonly string[];
   readonly confirmedDispatchesCount: number;
   readonly missingErpReceiptsCount: number;
-  readonly reconciliationPayload: {
-    readonly warehouse: Readonly<Record<string, number>>;
-    readonly receipts: readonly ErpReconciliationReceipt[];
+  readonly unexpectedErpReceiptsCount: number;
+  readonly erpSyncAdjustmentsCount: number;
+  readonly reconciliationPayload: ErpReconciliationPayload;
+}
+
+async function readAuthoritativeReconcileSnapshot(
+  dbOrTx: Database | Transaction,
+  workspaceId: string,
+  erpDestinationId: string,
+  lockProductsForUpdate = false,
+): Promise<{
+  catalog: (typeof products.$inferSelect)[];
+  activity: WorkspaceReconcileActivity;
+  quiescent: boolean;
+  payload: ErpReconciliationPayload;
+}> {
+  const lockedProducts = lockProductsForUpdate
+    ? await dbOrTx.select().from(products).where(eq(products.workspaceId, workspaceId)).orderBy(asc(products.id)).for('update')
+    : await dbOrTx.select().from(products).where(eq(products.workspaceId, workspaceId)).orderBy(asc(products.sku));
+  const catalog = [...lockedProducts].sort((a, b) => a.sku.localeCompare(b.sku));
+
+  const [destRow] = await dbOrTx.select({
+    reconciling: sql<boolean>`${erpDestinations.reconcileLeaseUntil} IS NOT NULL AND ${erpDestinations.reconcileLeaseUntil} > now()`,
+  }).from(erpDestinations).where(and(eq(erpDestinations.workspaceId, workspaceId), eq(erpDestinations.id, erpDestinationId)));
+
+  const openOrders = await dbOrTx.select({ id: canonicalOrders.id }).from(canonicalOrders).where(and(
+    eq(canonicalOrders.workspaceId, workspaceId),
+    inArray(canonicalOrders.status, ['PENDING', 'PAID']),
+  ));
+
+  const activeJobs = await dbOrTx.select({ id: pipelineJobs.id }).from(pipelineJobs).where(and(
+    eq(pipelineJobs.workspaceId, workspaceId),
+    inArray(pipelineJobs.state, ['QUEUED', 'PROCESSING']),
+  ));
+
+  const pendingOrUnfinalized = await dbOrTx.select({ orderId: erpDispatches.orderId })
+    .from(erpDispatches)
+    .innerJoin(canonicalOrders, and(
+      eq(canonicalOrders.workspaceId, erpDispatches.workspaceId),
+      eq(canonicalOrders.id, erpDispatches.orderId),
+    ))
+    .where(and(
+      eq(erpDispatches.workspaceId, workspaceId),
+      or(
+        inArray(erpDispatches.state, ['PENDING', 'PROCESSING', 'FAILED', 'EXHAUSTED']),
+        isNull(erpDispatches.protocol),
+        inArray(canonicalOrders.status, ['PENDING', 'PAID']),
+      ),
+    ));
+
+  const reservedUnits = catalog.reduce((sum, p) => sum + p.reservedStock, 0);
+  const activity: WorkspaceReconcileActivity = {
+    reservedUnits,
+    openOrdersCount: openOrders.length,
+    activeJobsCount: activeJobs.length,
+    pendingOrUnfinalizedDispatchesCount: pendingOrUnfinalized.length,
+    activeReconcileLease: Boolean(destRow?.reconciling),
+  };
+  const quiescent =
+    activity.reservedUnits === 0 &&
+    activity.openOrdersCount === 0 &&
+    activity.activeJobsCount === 0 &&
+    activity.pendingOrUnfinalizedDispatchesCount === 0 &&
+    !activity.activeReconcileLease;
+
+  const confirmed = await dbOrTx.select().from(erpDispatches).where(and(
+    eq(erpDispatches.workspaceId, workspaceId),
+    eq(erpDispatches.erpDestinationId, erpDestinationId),
+    eq(erpDispatches.state, 'CONFIRMED'),
+  )).orderBy(asc(erpDispatches.createdAt), asc(erpDispatches.orderId));
+
+  const expectedReceipts: ErpReconciliationReceipt[] = confirmed.map((dispatch) => {
+    if (!dispatch.protocol) throw new HubError(409, 'ERP_CONFIRMATION_MISSING', 'Despacho confirmado sem protocolo ERP.');
+    const decoded = decodeLegacyErpOrder(dispatch.payload);
+    const digest = hashLegacyErpOrder(decoded);
+    return {
+      codigoPedido: decoded.codigo_pedido,
+      digest,
+      protocoloErp: dispatch.protocol,
+      origemCanal: decoded.origem_canal,
+      ufEntrega: decoded.uf_entrega,
+      valorTotal: decoded.valor_total,
+      itens: decoded.itens_pedido.map(i => ({ codigo_sku: i.codigo_sku, quantidade: i.quantidade, preco_unitario: i.preco_unitario })),
+      confirmedAt: (dispatch.confirmedAt ?? dispatch.createdAt).toISOString(),
+    };
+  });
+
+  const syncMovements = await dbOrTx.select({
+    movementId: inventoryLedger.id,
+    sku: products.sku,
+    delta: inventoryLedger.delta,
+    availableAfter: inventoryLedger.availableAfter,
+  }).from(inventoryLedger)
+    .innerJoin(products, and(eq(products.workspaceId, inventoryLedger.workspaceId), eq(products.id, inventoryLedger.productId)))
+    .where(and(
+      eq(inventoryLedger.workspaceId, workspaceId),
+      eq(inventoryLedger.erpDestinationId, erpDestinationId),
+      eq(inventoryLedger.reason, 'ERP_SYNC'),
+    ))
+    .orderBy(asc(inventoryLedger.timestamp), asc(inventoryLedger.id));
+
+  const expectedAdjustments: ErpReconciliationAdjustment[] = syncMovements.map(row => ({
+    movementId: row.movementId,
+    sku: row.sku,
+    delta: row.delta,
+    balance: row.availableAfter,
+  }));
+
+  const authoritativeWarehouse: Record<string, number> = {};
+  for (const p of catalog) authoritativeWarehouse[p.sku] = p.currentStock;
+
+  return {
+    catalog,
+    activity,
+    quiescent,
+    payload: {
+      warehouse: authoritativeWarehouse,
+      receipts: expectedReceipts,
+      adjustments: expectedAdjustments,
+    },
   };
 }
 
@@ -456,12 +597,7 @@ export async function inspectHubErpCoherence(
   assertUuid(workspaceId, 'workspaceId');
   assertUuid(erpDestinationId, 'erpDestinationId');
 
-  const catalog = await db.select().from(products).where(eq(products.workspaceId, workspaceId)).orderBy(asc(products.sku));
-  const confirmed = await db.select().from(erpDispatches).where(and(
-    eq(erpDispatches.workspaceId, workspaceId),
-    eq(erpDispatches.erpDestinationId, erpDestinationId),
-    eq(erpDispatches.state, 'CONFIRMED'),
-  )).orderBy(asc(erpDispatches.createdAt));
+  const { catalog, activity, quiescent, payload } = await readAuthoritativeReconcileSnapshot(db, workspaceId, erpDestinationId, false);
 
   const productComparison = catalog.map((p) => {
     const erpStock = Object.hasOwn(erpWarehouse, p.sku) ? erpWarehouse[p.sku]! : null;
@@ -479,38 +615,97 @@ export async function inspectHubErpCoherence(
   const knownSkus = new Set(catalog.map(p => p.sku));
   const unexpectedWarehouseSkus = Object.keys(erpWarehouse).filter(sku => !knownSkus.has(sku));
 
-  const expectedReceipts: ErpReconciliationReceipt[] = confirmed.map((dispatch) => {
-    if (!dispatch.protocol) throw new HubError(409, 'ERP_CONFIRMATION_MISSING', 'Despacho confirmado sem protocolo ERP.');
-    const decoded = decodeLegacyErpOrder(dispatch.payload);
-    const digest = createHash('sha256').update(JSON.stringify(decoded)).digest('hex');
-    return {
-      codigoPedido: decoded.codigo_pedido,
-      digest,
-      protocoloErp: dispatch.protocol,
-      origemCanal: decoded.origem_canal,
-      ufEntrega: decoded.uf_entrega,
-      valorTotal: decoded.valor_total,
-      itens: decoded.itens_pedido.map(i => ({ codigo_sku: i.codigo_sku, quantidade: i.quantidade, preco_unitario: i.preco_unitario })),
-      confirmedAt: (dispatch.confirmedAt ?? dispatch.createdAt).toISOString(),
-    };
-  });
-
   const erpReceiptMap = new Map(erpReceipts.map(r => [r.codigoPedido, r.protocoloErp]));
-  const missingErpReceiptsCount = expectedReceipts.filter(r => erpReceiptMap.get(r.codigoPedido) !== r.protocoloErp).length;
-  const authoritativeWarehouse: Record<string, number> = {};
-  for (const p of catalog) authoritativeWarehouse[p.sku] = p.currentStock;
+  const expectedReceiptMap = new Map(payload.receipts.map(r => [r.codigoPedido, r.protocoloErp]));
+  const missingErpReceiptsCount = payload.receipts.filter(r => erpReceiptMap.get(r.codigoPedido) !== r.protocoloErp).length;
+  const unexpectedErpReceiptsCount = erpReceipts.filter(r => expectedReceiptMap.get(r.codigoPedido) !== r.protocoloErp).length;
 
   return {
-    coherent: productComparison.every(p => p.matches) && unexpectedWarehouseSkus.length === 0 && missingErpReceiptsCount === 0,
+    coherent:
+      productComparison.every(p => p.matches) &&
+      unexpectedWarehouseSkus.length === 0 &&
+      missingErpReceiptsCount === 0 &&
+      unexpectedErpReceiptsCount === 0,
+    quiescent,
+    activeWork: activity,
     workspaceId,
     erpDestinationId,
     products: productComparison,
     unexpectedWarehouseSkus,
-    confirmedDispatchesCount: expectedReceipts.length,
+    confirmedDispatchesCount: payload.receipts.length,
     missingErpReceiptsCount,
-    reconciliationPayload: {
-      warehouse: authoritativeWarehouse,
-      receipts: expectedReceipts,
-    },
+    unexpectedErpReceiptsCount,
+    erpSyncAdjustmentsCount: payload.adjustments.length,
+    reconciliationPayload: payload,
   };
+}
+
+/**
+ * Executa reconciliação com fence durável de TTL curto em `erp_destinations`, em 3 fases sem HTTP dentro de transação SQL:
+ * 1) Transação curta (`FOR UPDATE` em workspace, erp_destinations e products): valida quiescência estrita e grava lease;
+ * 2) Fora do SQL: executa `applyRemoteReconcile(payload)` contra o Mock ERP dedicado enquanto workers/reservas/webhooks são bloqueados pelo lease;
+ * 3) `finally`: libera o lease pelo token exclusivo.
+ */
+export async function executeFencedErpReconciliation<T>(
+  db: Database,
+  workspaceId: string,
+  erpDestinationId: string,
+  applyRemoteReconcile: (payload: ErpReconciliationPayload) => Promise<T>,
+  options?: { readonly leaseTtlMs?: number },
+): Promise<{ readonly payload: ErpReconciliationPayload; readonly result: T }> {
+  assertUuid(workspaceId, 'workspaceId');
+  assertUuid(erpDestinationId, 'erpDestinationId');
+  const leaseTtlMs = options?.leaseTtlMs ?? 30_000;
+  if (!Number.isInteger(leaseTtlMs) || leaseTtlMs < 1_000 || leaseTtlMs > 120_000) {
+    throw new HubError(422, 'INVALID_RECONCILE_LEASE_TTL', 'TTL do lease de reconciliação deve estar entre 1000 ms e 120000 ms.');
+  }
+
+  const leaseToken = crypto.randomUUID();
+  const payload = await inTransaction(db, async (tx): Promise<ErpReconciliationPayload> => {
+    const [workspace] = await tx.select({ id: workspaces.id }).from(workspaces)
+      .where(and(eq(workspaces.id, workspaceId), eq(workspaces.kind, 'ACCOUNT')))
+      .for('update');
+    if (!workspace) throw new HubError(404, 'WORKSPACE_NOT_FOUND', 'Workspace ACCOUNT não encontrado.');
+
+    const [dest] = await tx.select({
+      destination: erpDestinations,
+      reconciling: sql<boolean>`${erpDestinations.reconcileLeaseUntil} IS NOT NULL AND ${erpDestinations.reconcileLeaseUntil} > now()`,
+    }).from(erpDestinations)
+      .where(and(eq(erpDestinations.workspaceId, workspaceId), eq(erpDestinations.id, erpDestinationId), eq(erpDestinations.state, 'ACTIVE')))
+      .for('update');
+    if (!dest) throw new HubError(404, 'ERP_DESTINATION_NOT_FOUND', 'Destino ERP ativo não encontrado para este negócio.');
+    if (dest.reconciling) {
+      throw new HubError(409, 'ERP_WORK_IN_PROGRESS', 'Destino ERP já possui reconciliação em andamento.');
+    }
+
+    const snapshot = await readAuthoritativeReconcileSnapshot(tx, workspaceId, erpDestinationId, true);
+    if (!snapshot.quiescent) {
+      throw new HubError(
+        409,
+        'ERP_WORK_IN_PROGRESS',
+        'Reconciliação bloqueada: há reservas ativas, jobs em curso ou despachos ERP pendentes/não finalizados neste negócio.',
+      );
+    }
+
+    await tx.update(erpDestinations).set({
+      reconcileLeaseToken: leaseToken,
+      reconcileLeaseUntil: sql`now() + (${leaseTtlMs} * interval '1 millisecond')`,
+    }).where(and(eq(erpDestinations.workspaceId, workspaceId), eq(erpDestinations.id, erpDestinationId)));
+
+    return snapshot.payload;
+  });
+
+  try {
+    const result = await applyRemoteReconcile(payload);
+    return { payload, result };
+  } finally {
+    await db.update(erpDestinations).set({
+      reconcileLeaseToken: null,
+      reconcileLeaseUntil: null,
+    }).where(and(
+      eq(erpDestinations.workspaceId, workspaceId),
+      eq(erpDestinations.id, erpDestinationId),
+      eq(erpDestinations.reconcileLeaseToken, leaseToken),
+    ));
+  }
 }

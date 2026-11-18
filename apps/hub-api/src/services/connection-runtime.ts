@@ -1,6 +1,6 @@
-import { canonicalOrders, connections, erpDestinations, erpDispatches, pipelineJobs, workspaces, type Database } from '@omnihub/database';
+import { canonicalOrders, connections, erpDestinations, erpDispatches, pipelineJobs, products, workspaces, type Database } from '@omnihub/database';
 import { localMeliGateway } from '@omnihub/marketplace-adapters';
-import { and, eq, inArray, isNull, or } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { ErpTargetBinding } from '../config/runtime';
 import { CompilerPipeline } from '../pipeline/compiler-pipeline';
 import { HubError } from '../errors';
@@ -59,12 +59,18 @@ export class ConnectionRuntime {
     if (!target) throw new HubError(404, 'ERP_DESTINATION_NOT_FOUND', 'Destino ERP não permitido.');
     await this.db.transaction(async tx => {
       await tx.select().from(workspaces).where(eq(workspaces.id, context.workspaceId)).for('update');
-      const [row] = await tx.select().from(erpDestinations).where(and(eq(erpDestinations.workspaceId, context.workspaceId), eq(erpDestinations.id, id), eq(erpDestinations.configKey, target.configKey), eq(erpDestinations.endpointOrigin, approvedErpOrigin(target.url)))).for('update');
+      const allDestinations = await tx.select({
+        destination: erpDestinations,
+        reconciling: sql<boolean>`${erpDestinations.reconcileLeaseUntil} IS NOT NULL AND ${erpDestinations.reconcileLeaseUntil} > now()`,
+      }).from(erpDestinations).where(eq(erpDestinations.workspaceId, context.workspaceId)).for('update');
+      if (allDestinations.some(d => d.reconciling)) throw new HubError(409, 'ERP_WORK_IN_PROGRESS', 'Destino ERP em reconciliação ativa; aguarde a conclusão.');
+      const row = allDestinations.find(d => d.destination.id === id && d.destination.configKey === target.configKey && d.destination.endpointOrigin === approvedErpOrigin(target.url))?.destination;
       if (!row) throw new HubError(404, 'ERP_DESTINATION_NOT_FOUND', 'Destino ERP não permitido.');
       if (row.state === 'ACTIVE') return;
+      const [activeReservation] = await tx.select({ id: products.id }).from(products).where(and(eq(products.workspaceId, context.workspaceId), gt(products.reservedStock, 0))).limit(1);
       const [pendingJob] = await tx.select({ id: pipelineJobs.id }).from(pipelineJobs).where(and(eq(pipelineJobs.workspaceId, context.workspaceId), inArray(pipelineJobs.state, ['QUEUED', 'PROCESSING', 'FAILED']))).limit(1);
       const [pendingDispatch] = await tx.select({ id: erpDispatches.orderId }).from(erpDispatches).innerJoin(canonicalOrders, eq(canonicalOrders.id, erpDispatches.orderId)).where(and(eq(erpDispatches.workspaceId, context.workspaceId), or(isNull(erpDispatches.protocol), eq(erpDispatches.state, 'PROCESSING'), eq(canonicalOrders.status, 'PAID')))).limit(1);
-      if (pendingJob || pendingDispatch) throw new HubError(409, 'ERP_WORK_IN_PROGRESS', 'Concilie os trabalhos pendentes antes de trocar o ERP.');
+      if (activeReservation || pendingJob || pendingDispatch) throw new HubError(409, 'ERP_WORK_IN_PROGRESS', 'Concilie os trabalhos pendentes antes de trocar o ERP.');
       await tx.update(erpDestinations).set({ state: 'DISABLED' }).where(and(eq(erpDestinations.workspaceId, context.workspaceId), eq(erpDestinations.state, 'ACTIVE')));
       await tx.update(erpDestinations).set({ state: 'ACTIVE' }).where(eq(erpDestinations.id, id));
     });
