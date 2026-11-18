@@ -1,5 +1,5 @@
 ﻿param(
-  [Parameter(Mandatory = $true)][ValidateSet('inspect-seller', 'predict-category', 'inspect-category', 'list-items', 'inspect-item', 'dry-run-publish', 'validate-publish', 'publish', 'bind-item', 'pause')][string]$Action,
+  [Parameter(Mandatory = $true)][ValidateSet('inspect-seller', 'predict-category', 'inspect-category', 'list-items', 'inspect-item', 'dry-run-publish', 'validate-publish', 'publish', 'bind-item', 'activate', 'pause')][string]$Action,
   [Parameter(Mandatory = $true)][string]$WorkspaceId,
   [Parameter(Mandatory = $true)][string]$OwnerUserId,
   [Parameter(Mandatory = $true)][string]$ConnectionId,
@@ -24,6 +24,7 @@
   [switch]$AllowDuplicateItem,
   [switch]$SkipValidate,
   [switch]$ConfirmPublish,
+  [switch]$ConfirmActivate,
   [switch]$ConfirmPause,
   [string]$StatusFilter = '',
   [int]$Limit = 0,
@@ -39,6 +40,9 @@ if (!(Test-Path -LiteralPath $config -PathType Leaf)) { throw 'Docker configurat
 if ($AttributesJson -and $AttributesFile) { throw 'Specify either -AttributesJson or -AttributesFile, not both.' }
 if ($SaleTermsJson -and $SaleTermsFile) { throw 'Specify either -SaleTermsJson or -SaleTermsFile, not both.' }
 if ($PictureUrl -and $UseAppTestPicture) { throw 'Specify either -PictureUrl or -UseAppTestPicture, not both.' }
+if ($ConfirmActivate -and $ConfirmPause) { throw 'Specify either -ConfirmActivate or -ConfirmPause, not both.' }
+if ($Action -eq 'activate' -and ![string]$ItemId.Trim()) { throw 'Specify -ItemId when using -Action activate.' }
+if ($Action -eq 'activate' -and !$ConfirmActivate) { throw 'Specify -ConfirmActivate when using -Action activate.' }
 
 function Resolve-NormalizedAttributesJson([string]$RawJson, [string]$FilePath) {
   $candidate = $RawJson
@@ -102,6 +106,7 @@ if ($AllowExistingMapping) { $scriptArgs += '--allow-existing-mapping' }
 if ($AllowDuplicateItem) { $scriptArgs += '--allow-duplicate-item' }
 if ($SkipValidate) { $scriptArgs += '--skip-validate' }
 if ($ConfirmPublish) { $scriptArgs += '--confirm-publish' }
+if ($ConfirmActivate) { $scriptArgs += '--confirm-activate' }
 if ($ConfirmPause) { $scriptArgs += '--confirm-pause' }
 if ($StatusFilter) { $scriptArgs += @('--status', $StatusFilter) }
 if ($Limit -gt 0) { $scriptArgs += @('--limit', [string]$Limit) }

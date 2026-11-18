@@ -62,6 +62,44 @@ export interface MeliItemVariationSummary {
   readonly userProductId: string | null;
   readonly sellerSku?: string | null;
 }
+export type MeliItemLifecycleCategory =
+  | 'ACTIVE'
+  | 'PAUSED_VOLUNTARY'
+  | 'PAUSED_NO_STOCK'
+  | 'UNDER_REVIEW'
+  | 'BLOCKED_ACCOUNT_OR_MODERATION'
+  | 'CLOSED'
+  | 'UNKNOWN_STATUS';
+
+export type MeliItemStateReasonCode =
+  | 'ALREADY_ACTIVE'
+  | 'PAUSED_VOLUNTARY'
+  | 'ITEM_OUT_OF_STOCK'
+  | 'ITEM_UNDER_REVIEW'
+  | 'ITEM_BLOCKED_OR_MODERATED'
+  | 'SELLER_ACCOUNT_RESTRICTED'
+  | 'ITEM_CLOSED'
+  | 'ITEM_UNKNOWN_STATUS';
+
+export interface MeliSellerAccountStatusSummary {
+  readonly siteStatus: string | null;
+  readonly mercadoEnviosStatus: string | null;
+  readonly sellAllowed: boolean | null;
+  readonly sellBlockCodes: readonly string[];
+  readonly requiredAction: string | null;
+}
+
+export interface MeliItemStateDiagnosis {
+  readonly category: MeliItemLifecycleCategory;
+  readonly canActivate: boolean;
+  readonly isAlreadyActive: boolean;
+  readonly reasonCode: MeliItemStateReasonCode;
+  readonly blockingReasons: readonly string[];
+  readonly shippingAdvisoryCodes: readonly string[];
+  readonly irAddressReadiness: 'ME2_OR_CUSTOM_CONFIGURED' | 'NOT_SPECIFIED_RISK_NO_RECEIVER_ADDRESS' | 'UNKNOWN_UNTIL_ORDER';
+  readonly summary: string;
+}
+
 export interface MeliItemInspection {
   readonly id: string;
   readonly sellerId: string;
@@ -69,9 +107,19 @@ export interface MeliItemInspection {
   readonly familyName: string | null;
   readonly categoryId: string;
   readonly status: string;
+  readonly subStatus: readonly string[];
+  readonly statusReasons: readonly string[];
+  readonly itemTags: readonly string[];
+  readonly channels: readonly string[];
+  readonly buyingMode: string | null;
+  readonly listingTypeId: string | null;
+  readonly condition: string | null;
+  readonly domainId: string | null;
+  readonly health: number | null;
   readonly price: number;
   readonly currencyId: string;
   readonly availableQuantity: number;
+  readonly soldQuantity: number;
   readonly userProductId: string | null;
   readonly sellerSku: string | null;
   readonly picturesCount: number;
@@ -80,7 +128,12 @@ export interface MeliItemInspection {
   readonly permalink: string | null;
   readonly freeShipping: boolean;
   readonly shippingMode: string | null;
+  readonly shippingLogisticType: string | null;
+  readonly shippingTags: readonly string[];
   readonly localPickUp: boolean;
+  readonly storePickUp: boolean;
+  readonly sellerAccountStatus: MeliSellerAccountStatusSummary;
+  readonly stateDiagnosis: MeliItemStateDiagnosis;
   readonly variations: readonly MeliItemVariationSummary[];
   readonly stockModel: 'classic_item' | 'user_product_selling_address' | 'unsupported_multi_origin';
   readonly xVersionPresent: boolean;
@@ -146,9 +199,19 @@ export interface MeliLocalPublishReadiness {
   readonly readyForOfficialValidate: boolean;
   readonly warnings: readonly string[];
 }
+export type MeliValidationOutcome = 'VALID_NO_WARNINGS' | 'VALID_WITH_WARNINGS' | 'INVALID_BLOCKED';
 export interface MeliTestItemValidationResult {
   readonly validationScope: 'OFFICIAL_MELI_ITEMS_VALIDATE';
+  readonly outcome: MeliValidationOutcome;
   readonly valid: boolean;
+  readonly canProceedToPublish: boolean;
+  readonly warningsOnly: boolean;
+  readonly hasWarnings: boolean;
+  readonly warningsCount: number;
+  readonly blockingErrorsCount: number;
+  readonly unknownCausesCount: number;
+  readonly warnings: readonly AdapterErrorCauseItem[];
+  readonly blockingCauses: readonly AdapterErrorCauseItem[];
   readonly httpStatus: number;
   readonly sellerId: string;
   readonly modelUsed: 'classic_title' | 'user_products_family_name';
@@ -178,10 +241,48 @@ export interface MeliPublishedTestItem {
   readonly permalink: string | null;
   readonly variations: readonly MeliItemVariationSummary[];
   readonly modelUsed: 'classic_title' | 'user_products_family_name';
+  readonly validationOutcome?: MeliValidationOutcome;
+  readonly validationHttpStatus?: number;
+  readonly validationWarnings?: readonly AdapterErrorCauseItem[];
+}
+export interface MeliActivateTestItemOptions {
+  readonly expectedSku?: string;
+  readonly expectedAvailableQuantity?: number;
+}
+export interface MeliTestItemActivationResult {
+  readonly action: 'ACTIVATED' | 'ALREADY_ACTIVE';
+  readonly putExecuted: boolean;
+  readonly itemId: string;
+  readonly sellerId: string;
+  readonly previousStatus: string;
+  readonly currentStatus: string;
+  readonly putResponseStatus: string | null;
+  readonly before: MeliItemInspection;
+  readonly after: MeliItemInspection;
 }
 
 const KNOWN_CAPABILITY_TAGS = new Set(['test_user', 'user_product_seller', 'scalable_stock', 'normal', 'mshops']);
 const VALID_SEARCH_STATUSES = new Set(['active', 'paused', 'under_review', 'payment_required', 'inactive', 'closed']);
+const REVIEW_SUB_STATUSES = new Set([
+  'picture_downloading_pending',
+  'waiting_for_patch',
+  'held',
+  'pending_documentation',
+  'under_review',
+  'reviewing',
+]);
+const MODERATION_OR_BLOCK_SUB_STATUSES = new Set([
+  'forbidden',
+  'suspended_for_prevention',
+  'banned',
+  'infringement',
+  'moderation_penalty',
+  'blocked',
+  'deleted',
+  'freezed',
+  'unanswered_questions',
+  'warning',
+]);
 
 export function isSafeMeliTestListingTitle(title: string): boolean {
   const normalized = title.trim();
@@ -211,6 +312,17 @@ function safeIdentifier(value: unknown, maxLength = 80): string | undefined {
   if (/^(?:APP_USR|TG-|Bearer|eyJ)/i.test(trimmed)) return undefined;
   if (trimmed.length >= 32 && !/[_.:-]/.test(trimmed)) return undefined;
   return trimmed;
+}
+
+function extractSafeIdentifierList(raw: unknown, maxItems = 30, maxLength = 80): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (out.length >= maxItems) break;
+    const id = safeIdentifier(entry, maxLength);
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out;
 }
 
 export function extractMeliErrorDiagnostics(
@@ -250,14 +362,19 @@ export function extractMeliErrorDiagnostics(
   for (const entry of rawCauses) {
     if (typeof entry === 'string') {
       const code = safeIdentifier(entry, 100);
-      if (code) causes.push({ type: 'error', code, references: [] });
+      if (code) causes.push({ type: 'unknown', code, references: [] });
+      else causes.push({ type: 'unknown', code: 'unspecified_cause', references: [] });
       continue;
     }
-    if (!entry || typeof entry !== 'object') continue;
+    if (!entry || typeof entry !== 'object') {
+      causes.push({ type: 'unknown', code: 'unspecified_cause', references: [] });
+      continue;
+    }
     const c = entry as Record<string, unknown>;
     const department = safeIdentifier(c.department, 50);
     const causeId = typeof c.cause_id === 'number' && Number.isSafeInteger(c.cause_id) && c.cause_id >= 0 ? c.cause_id : undefined;
-    const type: 'error' | 'warning' = c.type === 'warning' ? 'warning' : 'error';
+    const type: 'error' | 'warning' | 'unknown' =
+      c.type === 'warning' ? 'warning' : c.type === 'error' ? 'error' : 'unknown';
     const code = safeIdentifier(c.code, 100) ?? 'unspecified_cause';
     const references = Array.isArray(c.references)
       ? c.references.filter((r): r is string => typeof r === 'string' && /^[A-Za-z0-9_.\[\]:/-]{1,80}$/.test(r) && !/^(?:APP_USR|TG-|Bearer|eyJ)/i.test(r)).slice(0, 10)
@@ -281,6 +398,239 @@ export function extractMeliErrorDiagnostics(
     ...(externalCode ? { externalCode } : {}),
     ...(externalMessage ? { externalMessage } : {}),
     causes,
+  };
+}
+
+export function classifyMeliValidationResponse(
+  status: number,
+  body: unknown,
+): Omit<MeliTestItemValidationResult, 'validationScope' | 'sellerId' | 'modelUsed' | 'payloadSent'> {
+  if (status >= 200 && status < 300) {
+    return {
+      outcome: 'VALID_NO_WARNINGS',
+      valid: true,
+      canProceedToPublish: true,
+      warningsOnly: false,
+      hasWarnings: false,
+      warningsCount: 0,
+      blockingErrorsCount: 0,
+      unknownCausesCount: 0,
+      warnings: [],
+      blockingCauses: [],
+      httpStatus: status,
+      diagnostics: null,
+    };
+  }
+  const diagnostics = extractMeliErrorDiagnostics(status, body);
+  const warnings = diagnostics.causes.filter(c => c.type === 'warning' && c.code !== 'unspecified_cause');
+  const errorCauses = diagnostics.causes.filter(c => c.type === 'error');
+  const unknownCauses = diagnostics.causes.filter(
+    c => c.type === 'unknown' || (c.type === 'warning' && c.code === 'unspecified_cause'),
+  );
+  const blockingCauses = [...errorCauses, ...unknownCauses];
+  const isWarningsOnly =
+    status === 400 &&
+    diagnostics.externalError === 'validation_error' &&
+    diagnostics.causes.length > 0 &&
+    warnings.length === diagnostics.causes.length &&
+    errorCauses.length === 0 &&
+    unknownCauses.length === 0;
+
+  return {
+    outcome: isWarningsOnly ? 'VALID_WITH_WARNINGS' : 'INVALID_BLOCKED',
+    valid: isWarningsOnly,
+    canProceedToPublish: isWarningsOnly,
+    warningsOnly: isWarningsOnly,
+    hasWarnings: warnings.length > 0,
+    warningsCount: warnings.length,
+    blockingErrorsCount: errorCauses.length,
+    unknownCausesCount: unknownCauses.length,
+    warnings,
+    blockingCauses,
+    httpStatus: status,
+    diagnostics,
+  };
+}
+
+export function classifyMeliItemLifecycleState(params: {
+  readonly status: string;
+  readonly subStatus: readonly string[];
+  readonly itemTags: readonly string[];
+  readonly availableQuantity: number;
+  readonly stockModel: MeliItemInspection['stockModel'];
+  readonly stockLocations: readonly { type: string; quantity: number }[];
+  readonly shippingMode: string | null;
+  readonly shippingLogisticType: string | null;
+  readonly shippingTags: readonly string[];
+  readonly sellerAccountStatus: MeliSellerAccountStatusSummary;
+}): MeliItemStateDiagnosis {
+  const {
+    status,
+    subStatus,
+    itemTags,
+    availableQuantity,
+    stockModel,
+    stockLocations,
+    shippingMode,
+    shippingLogisticType,
+    shippingTags,
+    sellerAccountStatus,
+  } = params;
+
+  const shippingAdvisoryCodes: string[] = [];
+  if (shippingMode === 'not_specified' || shippingLogisticType === 'not_specified') {
+    shippingAdvisoryCodes.push('shipping.mode_not_specified');
+  }
+  if (shippingTags.includes('adoption_required')) {
+    shippingAdvisoryCodes.push('shipping.adoption_required');
+  }
+  if (sellerAccountStatus.mercadoEnviosStatus === 'not_accepted') {
+    shippingAdvisoryCodes.push('seller.mercadoenvios_not_accepted');
+  }
+  const irAddressReadiness: MeliItemStateDiagnosis['irAddressReadiness'] =
+    shippingMode === 'not_specified' || shippingLogisticType === 'not_specified'
+      ? 'NOT_SPECIFIED_RISK_NO_RECEIVER_ADDRESS'
+      : shippingMode === 'me2' || shippingMode === 'custom' || shippingMode === 'me1'
+        ? 'ME2_OR_CUSTOM_CONFIGURED'
+        : 'UNKNOWN_UNTIL_ORDER';
+
+  const sellingAddressQty = stockModel === 'user_product_selling_address'
+    ? (stockLocations.find(l => l.type === 'selling_address')?.quantity ?? availableQuantity)
+    : availableQuantity;
+  const effectiveStock = Math.min(availableQuantity, sellingAddressQty);
+
+  const blockingReasons: string[] = [];
+  if (sellerAccountStatus.sellAllowed === false) {
+    blockingReasons.push('seller.sell_not_allowed');
+  }
+  if (sellerAccountStatus.siteStatus && sellerAccountStatus.siteStatus !== 'active') {
+    blockingReasons.push(`seller.site_status.${sellerAccountStatus.siteStatus}`);
+  }
+  for (const code of sellerAccountStatus.sellBlockCodes) {
+    blockingReasons.push(`seller.sell_code.${code}`);
+  }
+  for (const sub of subStatus) {
+    blockingReasons.push(`sub_status.${sub}`);
+  }
+  if (itemTags.includes('moderation_penalty')) {
+    blockingReasons.push('tag.moderation_penalty');
+  }
+
+  if (status === 'closed' || subStatus.includes('expired') || subStatus.includes('deleted')) {
+    return {
+      category: 'CLOSED',
+      canActivate: false,
+      isAlreadyActive: false,
+      reasonCode: 'ITEM_CLOSED',
+      blockingReasons: blockingReasons.length > 0 ? blockingReasons : [`status.${status}`],
+      shippingAdvisoryCodes,
+      irAddressReadiness,
+      summary: 'Anúncio encerrado/fechado (closed/expired); não pode ser reativado via PUT status=active.',
+    };
+  }
+
+  if (sellerAccountStatus.sellAllowed === false || (sellerAccountStatus.siteStatus && sellerAccountStatus.siteStatus !== 'active')) {
+    return {
+      category: 'BLOCKED_ACCOUNT_OR_MODERATION',
+      canActivate: false,
+      isAlreadyActive: false,
+      reasonCode: 'SELLER_ACCOUNT_RESTRICTED',
+      blockingReasons,
+      shippingAdvisoryCodes,
+      irAddressReadiness,
+      summary: 'Conta vendedora com restrição de venda (sell.allow=false ou site_status inativo); ativação bloqueada.',
+    };
+  }
+
+  const hasModerationSub = subStatus.some(s => MODERATION_OR_BLOCK_SUB_STATUSES.has(s)) || itemTags.includes('moderation_penalty');
+  if (status === 'inactive' || status === 'payment_required' || hasModerationSub) {
+    return {
+      category: 'BLOCKED_ACCOUNT_OR_MODERATION',
+      canActivate: false,
+      isAlreadyActive: false,
+      reasonCode: 'ITEM_BLOCKED_OR_MODERATED',
+      blockingReasons: blockingReasons.length > 0 ? blockingReasons : [`status.${status}`],
+      shippingAdvisoryCodes,
+      irAddressReadiness,
+      summary: `Anúncio com bloqueio ou moderação (status=${status}, sub_status=${subStatus.join(',') || 'none'}); não contornar restrição.`,
+    };
+  }
+
+  const hasReviewSub = subStatus.some(s => REVIEW_SUB_STATUSES.has(s));
+  if (status === 'under_review' || hasReviewSub) {
+    return {
+      category: 'UNDER_REVIEW',
+      canActivate: false,
+      isAlreadyActive: false,
+      reasonCode: 'ITEM_UNDER_REVIEW',
+      blockingReasons: blockingReasons.length > 0 ? blockingReasons : [`status.${status}`],
+      shippingAdvisoryCodes,
+      irAddressReadiness,
+      summary: `Anúncio em revisão ou processamento assíncrono (status=${status}, sub_status=${subStatus.join(',') || 'none'}); aguarde conclusão.`,
+    };
+  }
+
+  if (effectiveStock < 1 || subStatus.includes('out_of_stock')) {
+    return {
+      category: 'PAUSED_NO_STOCK',
+      canActivate: false,
+      isAlreadyActive: false,
+      reasonCode: 'ITEM_OUT_OF_STOCK',
+      blockingReasons: [...blockingReasons, 'stock.zero_available'],
+      shippingAdvisoryCodes,
+      irAddressReadiness,
+      summary: 'Anúncio sem saldo disponível (available_quantity < 1 ou out_of_stock); confirme estoque antes de ativar.',
+    };
+  }
+
+  if (subStatus.length > 0) {
+    return {
+      category: 'BLOCKED_ACCOUNT_OR_MODERATION',
+      canActivate: false,
+      isAlreadyActive: false,
+      reasonCode: 'ITEM_BLOCKED_OR_MODERATED',
+      blockingReasons,
+      shippingAdvisoryCodes,
+      irAddressReadiness,
+      summary: `Anúncio possui sub_status restritivo (${subStatus.join(',')}); ativação recusada por segurança.`,
+    };
+  }
+
+  if (status === 'active') {
+    return {
+      category: 'ACTIVE',
+      canActivate: true,
+      isAlreadyActive: true,
+      reasonCode: 'ALREADY_ACTIVE',
+      blockingReasons: [],
+      shippingAdvisoryCodes,
+      irAddressReadiness,
+      summary: 'Anúncio ativo e sem sub_status restritivo (status=active, sub_status=[]).',
+    };
+  }
+
+  if (status === 'paused') {
+    return {
+      category: 'PAUSED_VOLUNTARY',
+      canActivate: true,
+      isAlreadyActive: false,
+      reasonCode: 'PAUSED_VOLUNTARY',
+      blockingReasons: [],
+      shippingAdvisoryCodes,
+      irAddressReadiness,
+      summary: 'Anúncio pausado sem sub_status de bloqueio ou moderação e com saldo disponível; elegível para PUT status=active.',
+    };
+  }
+
+  return {
+    category: 'UNKNOWN_STATUS',
+    canActivate: false,
+    isAlreadyActive: false,
+    reasonCode: 'ITEM_UNKNOWN_STATUS',
+    blockingReasons: [`status.${status}`],
+    shippingAdvisoryCodes,
+    irAddressReadiness,
+    summary: `Estado do anúncio (${status}) não reconhecido para ativação automática.`,
   };
 }
 
@@ -599,8 +949,9 @@ export class MeliClient {
     jsonBody?: Record<string, unknown>,
     jsonMethod: 'PUT' | 'POST' = 'PUT',
     extraHeaders?: Record<string, string>,
+    allowRetry?: boolean,
   ): Promise<{ status: number; body: unknown; headers: Headers }> {
-    const retryable = form === undefined && !(jsonBody && jsonMethod === 'POST');
+    const retryable = allowRetry !== undefined ? allowRetry : (form === undefined && !(jsonBody && jsonMethod === 'POST'));
     const allowEmptyOk = jsonMethod === 'POST' && path === '/items/validate';
     for (let attempt = 0; ; attempt++) {
       const controller = new AbortController();
@@ -704,13 +1055,46 @@ export class MeliClient {
     return (await this.#getWithHeaders(path)).body;
   }
 
-  async getCurrentUser(): Promise<{ id: string; siteId: string; isTestUser: boolean }> {
+  async #getSellerIdentityWithAccountStatus(): Promise<{
+    id: string;
+    siteId: string;
+    isTestUser: boolean;
+    accountStatus: MeliSellerAccountStatusSummary;
+  }> {
     const raw = await this.#get('/users/me');
+    let user: ReturnType<typeof decodeMeliIdentity>;
     try {
-      const user = decodeMeliIdentity(raw);
-      this.#checkOwner(externalId(user.id));
-      return { id: externalId(user.id), siteId: user.site_id, isTestUser: user.tags.includes('test_user') };
-    } catch (error) { if (error instanceof AdapterError && error.code === 'ADAPTER_RESOURCE_MISMATCH') throw error; return invalidResponse(); }
+      user = decodeMeliIdentity(raw);
+    } catch {
+      return invalidResponse();
+    }
+    const id = externalId(user.id);
+    this.#checkOwner(id);
+    const rawObj = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+    const statusObj = rawObj.status && typeof rawObj.status === 'object' ? rawObj.status as Record<string, unknown> : null;
+    const sellObj = statusObj?.sell && typeof statusObj.sell === 'object' ? statusObj.sell as Record<string, unknown> : null;
+    const siteStatus = safeIdentifier(statusObj?.site_status ?? rawObj.site_status, 50) ?? null;
+    const mercadoEnviosStatus = safeIdentifier(statusObj?.mercadoenvios, 50) ?? null;
+    const sellAllowed = typeof sellObj?.allow === 'boolean' ? sellObj.allow : null;
+    const sellBlockCodes = extractSafeIdentifierList(sellObj?.codes, 20, 60);
+    const requiredAction = safeIdentifier(statusObj?.required_action, 60) ?? null;
+    return {
+      id,
+      siteId: user.site_id,
+      isTestUser: user.tags.includes('test_user'),
+      accountStatus: {
+        siteStatus,
+        mercadoEnviosStatus,
+        sellAllowed,
+        sellBlockCodes,
+        requiredAction,
+      },
+    };
+  }
+
+  async getCurrentUser(): Promise<{ id: string; siteId: string; isTestUser: boolean }> {
+    const { id, siteId, isTestUser } = await this.#getSellerIdentityWithAccountStatus();
+    return { id, siteId, isTestUser };
   }
 
   async inspectSellerCapabilities(): Promise<MeliSellerCapabilities> {
@@ -841,7 +1225,15 @@ export class MeliClient {
     };
   }
 
-  async #inspectItemForIdentity(itemId: string, identity: { id: string; siteId: string; isTestUser: boolean }): Promise<MeliItemInspection> {
+  async #inspectItemForIdentity(
+    itemId: string,
+    identity: {
+      id: string;
+      siteId: string;
+      isTestUser: boolean;
+      accountStatus?: MeliSellerAccountStatusSummary;
+    },
+  ): Promise<MeliItemInspection> {
     if (!/^MLB[0-9]+$/.test(itemId)) throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Identificador de anúncio MLB inválido.');
     const raw = await this.#get(`/items/${itemId}`);
     if (!raw || typeof raw !== 'object' || !('seller_id' in raw) || externalId(raw.seller_id) !== identity.id) {
@@ -892,32 +1284,94 @@ export class MeliClient {
     const familyName = typeof item.family_name === 'string' ? item.family_name : null;
     const picturesCount = Array.isArray(item.pictures) ? item.pictures.length : 0;
     const isTestListing = Boolean((title && isSafeMeliTestListingTitle(title)) || (familyName && isSafeMeliTestListingTitle(familyName)));
+    const status = safeIdentifier(item.status, 50) ?? 'unknown';
+    const subStatus = extractSafeIdentifierList(item.sub_status, 25, 80);
+    const itemTags = extractSafeIdentifierList(item.tags, 30, 80);
+    const channels = extractSafeIdentifierList(item.channels, 15, 50);
+    const buyingMode = safeIdentifier(item.buying_mode, 50) ?? null;
+    const listingTypeId = safeIdentifier(item.listing_type_id, 50) ?? null;
+    const condition = safeIdentifier(item.condition, 50) ?? null;
+    const domainId = safeIdentifier(item.domain_id, 80) ?? null;
+    const health = typeof item.health === 'number' && Number.isFinite(item.health) ? item.health : null;
+    const availableQuantity = typeof item.available_quantity === 'number' && Number.isInteger(item.available_quantity) ? item.available_quantity : 0;
+    const soldQuantity = typeof item.sold_quantity === 'number' && Number.isInteger(item.sold_quantity) && item.sold_quantity >= 0 ? item.sold_quantity : 0;
+    const shippingMode = safeIdentifier(shipping.mode, 50) ?? null;
+    const shippingLogisticType = safeIdentifier(shipping.logistic_type, 50) ?? null;
+    const shippingTags = extractSafeIdentifierList(shipping.tags, 25, 80);
+    const freeShipping = shipping.free_shipping === true;
+    const localPickUp = shipping.local_pick_up === true;
+    const storePickUp = shipping.store_pick_up === true;
+
+    const sellerAccountStatus: MeliSellerAccountStatusSummary = identity.accountStatus ?? {
+      siteStatus: null,
+      mercadoEnviosStatus: null,
+      sellAllowed: null,
+      sellBlockCodes: [],
+      requiredAction: null,
+    };
+
+    const stateDiagnosis = classifyMeliItemLifecycleState({
+      status,
+      subStatus,
+      itemTags,
+      availableQuantity,
+      stockModel,
+      stockLocations,
+      shippingMode,
+      shippingLogisticType,
+      shippingTags,
+      sellerAccountStatus,
+    });
+
+    const statusReasons: string[] = [
+      ...subStatus,
+      ...stateDiagnosis.blockingReasons.filter(r => !subStatus.includes(r)),
+    ];
+
     return {
       id: typeof item.id === 'string' ? item.id : itemId,
       sellerId: identity.id,
       title,
       familyName,
       categoryId: typeof item.category_id === 'string' ? item.category_id : '',
-      status: typeof item.status === 'string' ? item.status : 'unknown',
+      status,
+      subStatus,
+      statusReasons,
+      itemTags,
+      channels,
+      buyingMode,
+      listingTypeId,
+      condition,
+      domainId,
+      health,
       price: typeof item.price === 'number' ? item.price : Number(item.price ?? 0),
       currencyId: typeof item.currency_id === 'string' ? item.currency_id : 'BRL',
-      availableQuantity: typeof item.available_quantity === 'number' && Number.isInteger(item.available_quantity) ? item.available_quantity : 0,
+      availableQuantity,
+      soldQuantity,
       userProductId,
       sellerSku,
       picturesCount,
       isTestListing,
       dateCreated: typeof item.date_created === 'string' ? item.date_created : null,
       permalink: typeof item.permalink === 'string' ? item.permalink : null,
-      freeShipping: shipping.free_shipping === true,
-      shippingMode: typeof shipping.mode === 'string' ? shipping.mode : null,
-      localPickUp: shipping.local_pick_up === true,
-      variations, stockModel, xVersionPresent, stockLocations,
+      freeShipping,
+      shippingMode,
+      shippingLogisticType,
+      shippingTags,
+      localPickUp,
+      storePickUp,
+      sellerAccountStatus,
+      stateDiagnosis,
+      variations,
+      stockModel,
+      xVersionPresent,
+      stockLocations,
     };
   }
 
   async inspectItem(itemId: string): Promise<MeliItemInspection> {
     if (!/^MLB[0-9]+$/.test(itemId)) throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Identificador de anúncio MLB inválido.');
-    const identity = await this.getCurrentUser();
+    const identity = await this.#getSellerIdentityWithAccountStatus();
     if (!this.#options.expectedSellerId || identity.id !== this.#options.expectedSellerId || !identity.isTestUser || identity.siteId !== 'MLB') {
       throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Inspeção habilitada somente para vendedor de teste esperado.', 403);
     }
@@ -943,7 +1397,7 @@ export class MeliClient {
       throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Filtro de SKU ou título excede o tamanho permitido.');
     }
 
-    const identity = await this.getCurrentUser();
+    const identity = await this.#getSellerIdentityWithAccountStatus();
     if (!this.#options.expectedSellerId || identity.id !== this.#options.expectedSellerId || !identity.isTestUser || identity.siteId !== 'MLB') {
       throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Listagem de anúncios habilitada somente para vendedor de teste MLB esperado.', 403);
     }
@@ -1068,25 +1522,23 @@ export class MeliClient {
     if (!token || token.expiresAt <= this.#now() + 30000) token = await this.#refresh();
     const result = await this.#request('/items/validate', token.accessToken, undefined, body, 'POST');
     if (result.status >= 200 && result.status < 300) {
+      const classified = classifyMeliValidationResponse(result.status, result.body);
       return {
         validationScope: 'OFFICIAL_MELI_ITEMS_VALIDATE',
-        valid: true,
-        httpStatus: result.status,
+        ...classified,
         sellerId: capabilities.id,
         modelUsed,
         payloadSent: body,
-        diagnostics: null,
       };
     }
     if (result.status === 400 || result.status === 422) {
+      const classified = classifyMeliValidationResponse(result.status, result.body);
       return {
         validationScope: 'OFFICIAL_MELI_ITEMS_VALIDATE',
-        valid: false,
-        httpStatus: result.status,
+        ...classified,
         sellerId: capabilities.id,
         modelUsed,
         payloadSent: body,
-        diagnostics: extractMeliErrorDiagnostics(result.status, result.body),
       };
     }
     throw this.#httpError(result);
@@ -1110,9 +1562,10 @@ export class MeliClient {
         );
       }
     }
+    let validation: MeliTestItemValidationResult | undefined;
     if (input.validateBeforePost) {
-      const validation = await this.validateTestItem(input);
-      if (!validation.valid) {
+      validation = await this.validateTestItem(input);
+      if (!validation.canProceedToPublish) {
         throw new AdapterError(
           'MELI_HTTP_ERROR',
           HTTP_ERROR,
@@ -1153,14 +1606,148 @@ export class MeliClient {
       permalink: typeof item.permalink === 'string' ? item.permalink : null,
       variations,
       modelUsed,
+      ...(validation ? {
+        validationOutcome: validation.outcome,
+        validationHttpStatus: validation.httpStatus,
+        validationWarnings: validation.warnings,
+      } : {}),
+    };
+  }
+
+  /**
+   * Ativa/retoma explicitamente um anúncio de teste do vendedor test_user esperado.
+   * Diferencia paused voluntário, under_review, bloqueio/moderação/conta, falta de estoque e closed.
+   * Idempotente se já active (sem PUT desnecessário); executa PUT único sem retry cego e confirma via releitura.
+   */
+  async activateTestItem(itemId: string, options: MeliActivateTestItemOptions = {}): Promise<MeliTestItemActivationResult> {
+    if (itemId === 'MLB1234567890' || /^sandbox-/i.test(itemId) || !/^MLB[0-9]+$/.test(itemId)) {
+      throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Identificador de anúncio MLB inválido ou sintético.', 422);
+    }
+    const identity = await this.#getSellerIdentityWithAccountStatus();
+    if (!this.#options.expectedSellerId || identity.id !== this.#options.expectedSellerId || !identity.isTestUser || identity.siteId !== 'MLB') {
+      throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Ativação habilitada somente para vendedor de teste MLB esperado.', 403);
+    }
+    const before = await this.#inspectItemForIdentity(itemId, identity);
+    if (!before.isTestListing) {
+      throw new AdapterError(
+        'ADAPTER_INVALID_CONTEXT',
+        'Ativação permitida exclusivamente para anúncio identificado como Item de Teste - Não Ofertar.',
+        422,
+      );
+    }
+    if (options.expectedSku && before.sellerSku && before.sellerSku !== options.expectedSku) {
+      throw new AdapterError(
+        'ADAPTER_RESOURCE_MISMATCH',
+        `SKU do anúncio (${before.sellerSku}) diverge do SKU canônico esperado (${options.expectedSku}).`,
+        409,
+      );
+    }
+
+    const { stateDiagnosis } = before;
+    if (stateDiagnosis.category === 'CLOSED') {
+      throw new AdapterError(
+        'MELI_ITEM_CLOSED',
+        `Anúncio fechado/encerrado (status=${before.status}, sub_status=${before.subStatus.join(',') || 'none'}) não pode ser reativado.`,
+        409,
+      );
+    }
+    if (stateDiagnosis.category === 'UNDER_REVIEW') {
+      throw new AdapterError(
+        'MELI_ITEM_UNDER_REVIEW',
+        `Anúncio em revisão ou processamento assíncrono (status=${before.status}, sub_status=${before.subStatus.join(',') || 'none'}); aguarde conclusão sem forçar ativação.`,
+        409,
+      );
+    }
+    if (stateDiagnosis.category === 'BLOCKED_ACCOUNT_OR_MODERATION') {
+      throw new AdapterError(
+        'MELI_ITEM_BLOCKED_OR_MODERATED',
+        `Anúncio ou conta com restrição/moderação (${stateDiagnosis.reasonCode}: ${stateDiagnosis.blockingReasons.join(',') || before.status}); ativação recusada sem contornar restrição.`,
+        409,
+      );
+    }
+    if (stateDiagnosis.category === 'PAUSED_NO_STOCK' || before.availableQuantity < 1) {
+      throw new AdapterError(
+        'MELI_ITEM_OUT_OF_STOCK',
+        'Anúncio sem saldo disponível no Mercado Livre (available_quantity < 1); confirme estoque antes de ativar.',
+        409,
+      );
+    }
+    if (options.expectedAvailableQuantity !== undefined && before.availableQuantity > options.expectedAvailableQuantity) {
+      throw new AdapterError(
+        'ADAPTER_INVALID_CONTEXT',
+        `Saldo disponível no anúncio (${before.availableQuantity}) excede o saldo canônico disponível no Hub (${options.expectedAvailableQuantity}).`,
+        409,
+      );
+    }
+
+    if (stateDiagnosis.category === 'ACTIVE' && stateDiagnosis.isAlreadyActive) {
+      return {
+        action: 'ALREADY_ACTIVE',
+        putExecuted: false,
+        itemId: before.id,
+        sellerId: before.sellerId,
+        previousStatus: before.status,
+        currentStatus: before.status,
+        putResponseStatus: null,
+        before,
+        after: before,
+      };
+    }
+
+    if (stateDiagnosis.category !== 'PAUSED_VOLUNTARY' || !stateDiagnosis.canActivate) {
+      throw new AdapterError(
+        'MELI_ITEM_BLOCKED_OR_MODERATED',
+        `Estado atual do anúncio (${before.status}) não permite ativação automática segura.`,
+        409,
+      );
+    }
+
+    let token = this.#tokens;
+    if (!token || token.expiresAt <= this.#now() + 30000) token = await this.#refresh();
+    const putResult = await this.#request(`/items/${itemId}`, token.accessToken, undefined, { status: 'active' }, 'PUT', undefined, false);
+    if (putResult.status < 200 || putResult.status >= 300) throw this.#httpError(putResult);
+
+    if (!putResult.body || typeof putResult.body !== 'object') return invalidResponse();
+    const putBody = putResult.body as Record<string, unknown>;
+    if ('seller_id' in putBody && putBody.seller_id !== undefined && externalId(putBody.seller_id) !== identity.id) {
+      throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Resposta do PUT /items não pertence ao vendedor esperado.', 403);
+    }
+    if ('id' in putBody && typeof putBody.id === 'string' && putBody.id !== itemId) {
+      throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Resposta do PUT /items diverge do item solicitado.', 403);
+    }
+    const putResponseStatus = safeIdentifier(putBody.status, 50) ?? 'unknown';
+    const putSubStatus = extractSafeIdentifierList(putBody.sub_status, 25, 80);
+
+    const after = await this.#inspectItemForIdentity(itemId, identity);
+    if (putResponseStatus !== 'active' || putSubStatus.length > 0 || after.status !== 'active' || after.subStatus.length > 0) {
+      throw new AdapterError(
+        'MELI_ITEM_ACTIVATION_FAILED',
+        `Ativação não efetivada após PUT /items/${itemId} (putStatus=${putResponseStatus}, afterStatus=${after.status}, subStatus=${after.subStatus.join(',') || 'none'}).`,
+        409,
+      );
+    }
+
+    return {
+      action: 'ACTIVATED',
+      putExecuted: true,
+      itemId: after.id,
+      sellerId: after.sellerId,
+      previousStatus: before.status,
+      currentStatus: after.status,
+      putResponseStatus,
+      before,
+      after,
     };
   }
 
   async pauseTestItem(itemId: string): Promise<{ id: string; status: 'paused' }> {
-    await this.inspectItem(itemId);
+    const item = await this.inspectItem(itemId);
+    if (!item.isTestListing) {
+      throw new AdapterError('ADAPTER_INVALID_CONTEXT', 'Pausa permitida exclusivamente para anúncio identificado como Item de Teste.', 422);
+    }
     let token = this.#tokens;
     if (!token || token.expiresAt <= this.#now() + 30000) token = await this.#refresh();
-    const result = await this.#request(`/items/${itemId}`, token.accessToken, undefined, { status: 'paused' }, 'PUT');
+    const result = await this.#request(`/items/${itemId}`, token.accessToken, undefined, { status: 'paused' }, 'PUT', undefined, false);
     if (result.status < 200 || result.status >= 300) throw this.#httpError(result);
     return { id: itemId, status: 'paused' };
   }
