@@ -242,7 +242,7 @@ describe('cliente de leitura com transporte simulado', () => {
       transport: async (request) => {
         const url = new URL(request.url);
         if (url.pathname === '/users/me') return json({ id: 900000001, site_id: 'MLB', tags: ['test_user', 'user_product_seller', 'private_internal_tag'] });
-        if (url.pathname === '/categories/MLB3530') return json({ id: 'MLB3530', name: 'Outros', settings: { listing_allowed: true, buying_modes: ['buy_it_now'], shipping_modes: ['me2', 'custom'] } });
+        if (url.pathname === '/categories/MLB3530') return json({ id: 'MLB3530', name: 'Outros', settings: { listing_allowed: true, buying_modes: ['buy_it_now'], shipping_options: ['carrier', 'custom'] } });
         if (url.pathname === '/categories/MLB3530/attributes') return json([{ id: 'BRAND', name: 'Marca', value_type: 'string', tags: { required: true } }, { id: 'OPTIONAL_COLOR', name: 'Cor', tags: {} }]);
         if (url.pathname === '/items' && request.method === 'POST') {
           postCalls++;
@@ -264,6 +264,7 @@ describe('cliente de leitura com transporte simulado', () => {
     });
     const cat = await upSellerClient.inspectCategory('MLB3530');
     expect(cat.requiredAttributes.map(a => a.id)).toEqual(['BRAND']);
+    expect(cat.shippingModes).toEqual(['carrier', 'custom']);
 
     // Título comercial comum deve ser bloqueado antes de qualquer POST externo.
     await rejected(upSellerClient.publishTestItem({ title: 'Fonte Real ATX 600W Oferta', categoryId: 'MLB3530', price: 10, availableQuantity: 5 }), 'ADAPTER_INVALID_PAYLOAD');

@@ -87,5 +87,26 @@ Invoke-BackupExpectFailure 'reject-overwrite-existing-backup-manifest' @('-Proje
 $f10 = New-FixtureFolder 'reject-missing-project-app-container'
 Invoke-BackupExpectFailure 'reject-missing-running-app-container' @('-ProjectName', 'omnihub-nonexistent-guard-018') $f10
 
+$listingScript = Join-Path $repo 'docker/meli-listing.ps1'
+function Invoke-ListingExpectFailure([string]$CaseName, [string[]]$ExtraArgs, [hashtable]$Fixture) {
+  $argsList = @('-NoProfile', '-File', $listingScript, '-ConfigPath', $Fixture.Config, '-Action', 'dry-run-publish', '-WorkspaceId', $ws1, '-OwnerUserId', $owner, '-ConnectionId', $conn, '-ExpectedSellerId', '12345') + $ExtraArgs
+  $ErrorActionPreference = 'Continue'
+  $out = (& powershell @argsList 2>&1 | Out-String)
+  $code = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  Assert-True ($code -ne 0) "$CaseName expected non-zero exit code."
+  Assert-True (!$out.Contains('synthetic-key-material-preserve')) "$CaseName leaked keyring material."
+  $script:passed++
+  Write-Output "PASS $CaseName"
+}
+
+$f11 = New-FixtureFolder 'reject-conflicting-attributes-flags'
+$attrFile = Join-Path $f11.Folder 'attrs.json'
+[IO.File]::WriteAllText($attrFile, '[{"id":"BRAND","value_name":"Generica"}]', $utf8)
+Invoke-ListingExpectFailure 'reject-both-attributes-json-and-file' @('-AttributesJson', '[{"id":"BRAND","value_name":"Generica"}]', '-AttributesFile', $attrFile) $f11
+
+$f12 = New-FixtureFolder 'reject-malformed-attributes-json'
+Invoke-ListingExpectFailure 'reject-malformed-attributes-entry-missing-id' @('-AttributesJson', '[{"value_name":"SemId"}]') $f12
+
 Remove-Item -LiteralPath $root -Recurse -Force
 Write-Output "$passed provisioner & image-backup configuration guard cases passed; no real containers, databases or credentials were used."

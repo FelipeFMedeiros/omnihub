@@ -969,4 +969,289 @@ describe.skipIf(!testDatabaseUrl)('TASK-018 — Regressões QA (BUG-1A, BUG-1B, 
       await conn.client.unsafe(`DROP DATABASE IF EXISTS "${tempDbName}"`);
     }
   });
+
+  test('TASK-018 Fase Operacional (negócio LOCAL_FIXTURE isolado com catálogo multi-produto): duplicatas, atraso/503/3 tentativas, reserva ativa em falha, concorrência, cancelamento + reposição HMAC, restart/reconcile/lease/epoch e isolamento', async () => {
+    const prevAllowed = process.env.ERP_ALLOWED_ORIGINS;
+    const suffix = crypto.randomUUID().slice(0, 8);
+
+    async function seedLocalFixtureBusiness(label: string) {
+      const [user] = await conn.db.insert(users).values({
+        name: `Operador Local ${label}`,
+        email: `local-fixture-${label}-${suffix}@example.invalid`,
+        passwordHash: 'argon2id-test-hash',
+      }).returning();
+      createdUsers.push(user!.id);
+
+      const [workspace] = await conn.db.insert(workspaces).values({
+        ownerId: user!.id,
+        kind: 'ACCOUNT',
+        name: `Negócio Local ${label} ${suffix}`,
+      }).returning();
+      createdWorkspaces.push(workspace!.id);
+
+      const [connection] = await conn.db.insert(connections).values({
+        workspaceId: workspace!.id,
+        platform: 'MERCADO_LIVRE',
+        transportMode: 'LOCAL_FIXTURE',
+        state: 'ACTIVE',
+        credentialState: 'CONNECTED',
+        name: `Loja Local ${label}`,
+        externalAccountId: `local:${workspace!.id}`,
+      }).returning();
+
+      const erpDestinationId = crypto.randomUUID();
+      const configKey = `LOCAL-ERP-${label.toUpperCase()}-${suffix}`;
+      const endpointOrigin = `http://mock-erp-local-${label}-${suffix}:3002`;
+      const adminToken = `local-admin-token-${label}-${suffix}-`.repeat(3);
+      const webhookSecret = `local-hmac-secret-${label}-${suffix}-`.repeat(3);
+
+      const summary = await applyBusinessProvisioning(conn.db, {
+        workspaceId: workspace!.id,
+        verifiedOwnerId: user!.id,
+        connectionId: connection!.id,
+        expectedSellerId: `local:${workspace!.id}`,
+        erpDestinationId,
+        erpConfigKey: configKey,
+        erpEndpointOrigin: endpointOrigin,
+        allowedErpOrigins: endpointOrigin,
+        allowLocalFixtureForTesting: true,
+      });
+
+      return {
+        userId: user!.id,
+        workspaceId: workspace!.id,
+        connectionId: connection!.id,
+        erpDestinationId,
+        configKey,
+        endpointOrigin,
+        adminToken,
+        webhookSecret,
+        sku1: summary.product.sku,
+        product1Id: summary.product.id!,
+        workerContext: {
+          workspaceId: workspace!.id,
+          connectionId: connection!.id,
+          source: 'MERCADO_LIVRE' as const,
+          transportMode: 'LOCAL_FIXTURE' as const,
+          erpDestinationId,
+        },
+      };
+    }
+
+    const bizMain = await seedLocalFixtureBusiness('main');
+    const bizOther = await seedLocalFixtureBusiness('other');
+    process.env.ERP_ALLOWED_ORIGINS = `${bizMain.endpointOrigin},${bizOther.endpointOrigin}`;
+
+    try {
+      // Adiciona um segundo SKU auditável no negócio LOCAL_FIXTURE (sem tocar qualquer negócio OFFICIAL_TEST_USER)
+      const sku2 = 'SKU-MELI-TESTE-02';
+      const [prod2] = await conn.db.insert(products).values({
+        workspaceId: bizMain.workspaceId,
+        sku: sku2,
+        title: 'Segundo Item de Teste Local - Não Ofertar',
+        basePriceCents: 2000,
+        currentStock: 4,
+        reservedStock: 0,
+        safetyStock: 0,
+      }).returning();
+      await conn.db.insert(inventoryLedger).values({
+        workspaceId: bizMain.workspaceId,
+        erpDestinationId: bizMain.erpDestinationId,
+        productId: prod2!.id,
+        orderId: null,
+        delta: 4,
+        reason: 'MANUAL_ADJUST',
+        availableAfter: 4,
+      });
+
+      let mainErpRef!: ReturnType<typeof createMockErp>;
+      const mainTarget: ErpTargetBinding = {
+        workspaceId: bizMain.workspaceId,
+        erpDestinationId: bizMain.erpDestinationId,
+        configKey: bizMain.configKey,
+        url: bizMain.endpointOrigin,
+        adminToken: bizMain.adminToken,
+        webhookSecret: bizMain.webhookSecret,
+        transport: req => mainErpRef.handle(req),
+      };
+      const otherErp = createMockErp({
+        adminToken: bizOther.adminToken,
+        webhookSecret: bizOther.webhookSecret,
+        hubWebhookUrl: `http://localhost/api/webhooks/erp-stock/${bizOther.erpDestinationId}`,
+        warehouse: new Map([[bizOther.sku1, 5]]),
+        chaos: { minMs: 0, maxMs: 0, failureRate: 0 },
+        sleep: async () => {},
+      });
+      const otherTarget: ErpTargetBinding = {
+        workspaceId: bizOther.workspaceId,
+        erpDestinationId: bizOther.erpDestinationId,
+        configKey: bizOther.configKey,
+        url: bizOther.endpointOrigin,
+        adminToken: bizOther.adminToken,
+        webhookSecret: bizOther.webhookSecret,
+        transport: req => otherErp.handle(req),
+      };
+
+      const app = createApp({
+        db: conn.db,
+        runtime: {
+          erpTargets: [mainTarget, otherTarget],
+          adminToken: 'hub-operator-token-min-32-chars-local-fixture',
+          webhookSecret: bizMain.webhookSecret,
+          erpUrl: bizMain.endpointOrigin,
+          mockAdminToken: bizMain.adminToken,
+        },
+      });
+
+      mainErpRef = createMockErp({
+        adminToken: bizMain.adminToken,
+        webhookSecret: bizMain.webhookSecret,
+        hubWebhookUrl: `http://localhost/api/webhooks/erp-stock/${bizMain.erpDestinationId}`,
+        warehouse: new Map([[bizMain.sku1, 5], [sku2, 4]]),
+        chaos: { minMs: 0, maxMs: 0, failureRate: 0 },
+        sleep: async () => {},
+        transport: (input, init) => app.handle(new Request(String(input), init)),
+      });
+
+      const ingestionMain = new OrderIngestionService(conn.db, { workspaceId: bizMain.workspaceId, connectionId: bizMain.connectionId });
+      const sleepDelaysMs: number[] = [];
+      const dispatchMain = new ErpDispatchService(conn.db, bizMain.workerContext, {
+        configKey: bizMain.configKey,
+        url: bizMain.endpointOrigin,
+        adminToken: bizMain.adminToken,
+        transport: req => mainErpRef.handle(req),
+        sleep: async (ms) => { sleepDelaysMs.push(ms); },
+        random: () => 0.5,
+      });
+
+      // 1. Duplicatas: 1ª ingestão reserva 1 unidade de SKU-1 (5/1/4); 2ª ingestão do mesmo externalOrderId retorna 200 duplicate:true sem nova baixa!
+      const ordDup = makeCanonicalOrder(bizMain.sku1, 1, '7001001');
+      const ing1 = await ingestionMain.ingest(ordDup, { step: 'dup-1' });
+      expect(ing1).toMatchObject({ status: 201, duplicate: false });
+      const ing1Dup = await ingestionMain.ingest(makeCanonicalOrder(bizMain.sku1, 1, '7001001'), { step: 'dup-2' });
+      expect(ing1Dup).toMatchObject({ status: 200, duplicate: true });
+      expect(ing1Dup.order.id).toBe(ordDup.id);
+
+      // 2. Atraso / 503 transitório + sucesso na 3ª tentativa ([503, 503, 200]) -> faturamento consome reserva (5/1/4 -> 4/0/4) e registra 3 tentativas!
+      await mainErpRef.handle(new Request('http://localhost/api/v1/erp/chaos-config', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${bizMain.adminToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ sequence: [503, 503, 200] }),
+      }));
+      const emitted1 = emitCanonicalOrderToLegacyErp(ordDup, `oh:${bizMain.workspaceId}:${bizMain.connectionId}:${ordDup.externalOrderId}`);
+      await conn.db.insert(erpDispatches).values({
+        workspaceId: bizMain.workspaceId,
+        erpDestinationId: bizMain.erpDestinationId,
+        externalIdempotencyKey: emitted1.codigo_pedido,
+        orderId: ordDup.id,
+        payload: jsonValue(emitted1),
+      });
+      await dispatchMain.dispatch(ordDup.id);
+      const [disp1] = await conn.db.select().from(erpDispatches).where(eq(erpDispatches.orderId, ordDup.id));
+      expect(disp1!.state).toBe('CONFIRMED');
+      expect(disp1!.protocol).toMatch(/^FAT-/);
+      expect(sleepDelaysMs).toHaveLength(2);
+      expect(await conn.db.select().from(erpAttempts).where(eq(erpAttempts.orderId, ordDup.id))).toHaveLength(3);
+      const [p1AfterConfirm] = await conn.db.select().from(products).where(eq(products.id, bizMain.product1Id));
+      expect(p1AfterConfirm).toMatchObject({ currentStock: 4, reservedStock: 0, safetyStock: 0 });
+
+      // 3. Reserva ativa em falha ERP (3x 503 no SKU-2) + bloqueio de cancelamento sem conciliação:
+      await mainErpRef.handle(new Request('http://localhost/api/v1/erp/chaos-config', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${bizMain.adminToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ sequence: [503, 503, 503] }),
+      }));
+      const ordExhausted = makeCanonicalOrder(sku2, 1, '7001002');
+      await ingestionMain.ingest(ordExhausted, { step: 'exhausted' });
+      const emittedEx = emitCanonicalOrderToLegacyErp(ordExhausted, `oh:${bizMain.workspaceId}:${bizMain.connectionId}:${ordExhausted.externalOrderId}`);
+      await conn.db.insert(erpDispatches).values({
+        workspaceId: bizMain.workspaceId,
+        erpDestinationId: bizMain.erpDestinationId,
+        externalIdempotencyKey: emittedEx.codigo_pedido,
+        orderId: ordExhausted.id,
+        payload: jsonValue(emittedEx),
+      });
+      await expect(dispatchMain.dispatch(ordExhausted.id)).rejects.toMatchObject({ code: 'ERP_RETRIES_EXHAUSTED' });
+      const [p2Exhausted] = await conn.db.select().from(products).where(eq(products.id, prod2!.id));
+      expect(p2Exhausted).toMatchObject({ currentStock: 4, reservedStock: 1 }); // Reserva ativa preservada!
+      await expect(ingestionMain.cancel('MERCADO_LIVRE', ordExhausted.externalOrderId))
+        .rejects.toMatchObject({ status: 409, code: 'ORDER_DISPATCH_RECONCILIATION_REQUIRED' });
+
+      // 4. Concorrência no SKU-1 (saldo disponível = 4): 10 pedidos concorrentes de 1 unidade -> exatamente 4 Created (201) e 6 Conflict (409)!
+      const concurrentOrders = Array.from({ length: 10 }, (_, idx) => makeCanonicalOrder(bizMain.sku1, 1, `70020${idx}`));
+      const settled = await Promise.allSettled(concurrentOrders.map((o, idx) => ingestionMain.ingest(o, { conc: idx })));
+      const createdResults = settled.filter((r): r is PromiseFulfilledResult<{ status: 200 | 201; duplicate: boolean; order: ReturnType<typeof makeCanonicalOrder> }> => r.status === 'fulfilled' && r.value.status === 201);
+      const conflictResults = settled.filter((r): r is PromiseRejectedResult => r.status === 'rejected' && (r.reason as HubError)?.status === 409 && (r.reason as HubError)?.code === 'INSUFFICIENT_CANONICAL_STOCK');
+      expect(createdResults).toHaveLength(4);
+      expect(conflictResults).toHaveLength(6);
+      const [p1AfterConc] = await conn.db.select().from(products).where(eq(products.id, bizMain.product1Id));
+      expect(p1AfterConc).toMatchObject({ currentStock: 4, reservedStock: 4 });
+
+      // 5. Cancelamento idempotente das 4 reservas não despachadas do SKU-1 + reposição via webhook HMAC (ERP_SYNC):
+      for (const winner of createdResults) {
+        const cancel1 = await ingestionMain.cancel('MERCADO_LIVRE', winner.value.order.externalOrderId);
+        expect(cancel1).toMatchObject({ status: 200, duplicate: false });
+        const cancelDup = await ingestionMain.cancel('MERCADO_LIVRE', winner.value.order.externalOrderId);
+        expect(cancelDup).toMatchObject({ status: 200, duplicate: true });
+      }
+      const [p1AfterCancel] = await conn.db.select().from(products).where(eq(products.id, bizMain.product1Id));
+      expect(p1AfterCancel).toMatchObject({ currentStock: 4, reservedStock: 0 });
+
+      // HMAC inválido no webhook de estoque deve ser recusado com 403 sem alterar saldo:
+      const badHmacRes = await app.handle(new Request(`http://localhost/api/webhooks/erp-stock/${bizMain.erpDestinationId}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-erp-signature': 'sha256=' + '0'.repeat(64) },
+        body: JSON.stringify({ movementId: crypto.randomUUID(), sku: bizMain.sku1, quantity: 3 }),
+      }));
+      expect(badHmacRes.status).toBe(403);
+
+      // Reposição válida (+1 em SKU-1 -> saldo vai de 4 para 5) entregue com HMAC válido pelo Mock ERP:
+      const restockMovId = crypto.randomUUID();
+      const restockRes = await mainErpRef.handle(new Request('http://localhost/api/v1/erp/stock/adjust', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${bizMain.adminToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ movementId: restockMovId, sku: bizMain.sku1, delta: 1 }),
+      }));
+      expect(restockRes.status).toBe(200);
+      expect((await conn.db.select().from(products).where(eq(products.id, bizMain.product1Id)))[0]!.currentStock).toBe(5);
+
+      // 6. Reinício/Reconcile/Lease/Epoch e Isolamento:
+      // Enquanto ordExhausted de SKU-2 continua EXHAUSTED/reservado, reconcile em bizMain é bloqueado com 409 ERP_WORK_IN_PROGRESS, mas bizOther reconcilia livremente!
+      await expect(executeFencedErpReconciliation(conn.db, bizMain.workspaceId, bizMain.erpDestinationId, p =>
+        remoteReconcileOnMock(mainErpRef, bizMain.adminToken, p))).rejects.toMatchObject({ status: 409, code: 'ERP_WORK_IN_PROGRESS' });
+      const otherRec = await executeFencedErpReconciliation(conn.db, bizOther.workspaceId, bizOther.erpDestinationId, p =>
+        remoteReconcileOnMock(otherErp, bizOther.adminToken, p));
+      expect(otherRec.result.status).toBe('RECONCILIADO');
+
+      // Após conciliar manualmente o despacho EXHAUSTED de SKU-2 (zerando attempts para permitir cancelamento e liberando a reserva),
+      // simula restart de mainErpRef (voltando à memória zerada) e executa executeFencedErpReconciliation validando epoch monotônico!
+      await conn.db.delete(erpAttempts).where(eq(erpAttempts.orderId, ordExhausted.id));
+      await conn.db.delete(erpDispatches).where(eq(erpDispatches.orderId, ordExhausted.id));
+      await ingestionMain.cancel('MERCADO_LIVRE', ordExhausted.externalOrderId);
+
+      mainErpRef = createMockErp({
+        adminToken: bizMain.adminToken,
+        webhookSecret: bizMain.webhookSecret,
+        hubWebhookUrl: `http://localhost/api/webhooks/erp-stock/${bizMain.erpDestinationId}`,
+        warehouse: new Map([[bizMain.sku1, 99], [sku2, 99]]),
+        chaos: { minMs: 0, maxMs: 0, failureRate: 0 },
+        sleep: async () => {},
+      });
+      const recMain = await executeFencedErpReconciliation(conn.db, bizMain.workspaceId, bizMain.erpDestinationId, p =>
+        remoteReconcileOnMock(mainErpRef, bizMain.adminToken, p));
+      expect(recMain.payload.fencing?.epoch).toBe(1);
+      expect(recMain.result).toMatchObject({ status: 'RECONCILIADO', warehouse: { [bizMain.sku1]: 5, [sku2]: 4 } });
+
+      const [destMainAfter] = await conn.db.select().from(erpDestinations).where(eq(erpDestinations.id, bizMain.erpDestinationId));
+      expect(destMainAfter!.reconcileLeaseToken).toBeNull();
+      expect(destMainAfter!.reconcileLeaseUntil).toBeNull();
+      expect(destMainAfter!.reconcileEpoch).toBe(1);
+
+      const [otherProdAfter] = await conn.db.select().from(products).where(eq(products.id, bizOther.product1Id));
+      expect(otherProdAfter).toMatchObject({ currentStock: 5, reservedStock: 0, safetyStock: 0 });
+    } finally {
+      if (prevAllowed === undefined) delete process.env.ERP_ALLOWED_ORIGINS;
+      else process.env.ERP_ALLOWED_ORIGINS = prevAllowed;
+    }
+  });
 });

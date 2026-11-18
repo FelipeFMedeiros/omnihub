@@ -156,28 +156,30 @@ bun run docker:meli-listing -- `
   -ConnectionId UUID_CONEXAO_OFICIAL `
   -ExpectedSellerId ID_VENDEDOR_TESTE
 
-# 2.2 Inspecionar categoria e atributos obrigatórios antes de publicar
+# 2.2 Inspecionar categoria e atributos obrigatórios antes de publicar (MLB9198 suporta carrier/custom; MLB3530 suporta custom)
 bun run docker:meli-listing -- `
   -Action inspect-category `
-  -CategoryId MLB3530 `
+  -CategoryId MLB9198 `
   -WorkspaceId UUID_WORKSPACE `
   -OwnerUserId UUID_PROPRIETARIO `
   -ConnectionId UUID_CONEXAO_OFICIAL `
   -ExpectedSellerId ID_VENDEDOR_TESTE
 
-# 2.3 Validar plano de publicação (dry-run, sem POST externo)
+# 2.3 Validar plano de publicação (dry-run, sem POST externo) com JSON de atributos (BRAND, MODEL, EMPTY_GTIN_REASON=17055160 e SELLER_SKU)
 bun run docker:meli-listing -- `
   -Action dry-run-publish `
-  -CategoryId MLB3530 `
+  -CategoryId MLB9198 `
+  -AttributesFile output/task-018/private/official-cycle/test-item-attributes.json `
   -WorkspaceId UUID_WORKSPACE `
   -OwnerUserId UUID_PROPRIETARIO `
   -ConnectionId UUID_CONEXAO_OFICIAL `
   -ExpectedSellerId ID_VENDEDOR_TESTE
 
-# 2.4 Publicar exatamente 1 anúncio de teste (R$ 10,00, 5 unidades, sem retry de POST)
+# 2.4 Publicar exatamente 1 anúncio de teste (R$ 10,00, 5 unidades, family_name no modelo User Products, sem retry de POST)
 bun run docker:meli-listing -- `
   -Action publish `
-  -CategoryId MLB3530 `
+  -CategoryId MLB9198 `
+  -AttributesFile output/task-018/private/official-cycle/test-item-attributes.json `
   -ConfirmPublish `
   -WorkspaceId UUID_WORKSPACE `
   -OwnerUserId UUID_PROPRIETARIO `
@@ -185,7 +187,7 @@ bun run docker:meli-listing -- `
   -ExpectedSellerId ID_VENDEDOR_TESTE
 ```
 
-*(Caso a categoria exija atributos adicionais em `missingRequiredAttributes`, passe `-AttributesJson '[{"id":"BRAND","value_name":"Generica"}]'` no `dry-run-publish` e no `publish`.)*
+*(O wrapper `docker/meli-listing.ps1` aceita tanto `-AttributesFile <caminho.json>` quanto `-AttributesJson '[...]'`, transportando os argumentos codificados em Base64 para dentro do container `app` sem perda de aspas ou acentos no Windows PowerShell 5.1. Caso a categoria/conta exija imagem mínima `500x500` em `POST /items`, adicione `-PictureUrl "https://..."`.)*
 
 **Opção B — Publicação manual no painel do vendedor de teste (identificada como manual):**
 1. Autenticar no Mercado Livre com o **vendedor de teste** (perfil de navegador separado do comprador).

@@ -382,7 +382,8 @@ export class MeliClient {
     const cat = catRaw as Record<string, unknown>;
     const settings = cat.settings && typeof cat.settings === 'object' ? cat.settings as Record<string, unknown> : {};
     const buyingModes = Array.isArray(settings.buying_modes) ? settings.buying_modes.filter((m): m is string => typeof m === 'string') : [];
-    const shippingModes = Array.isArray(settings.shipping_modes) ? settings.shipping_modes.filter((m): m is string => typeof m === 'string') : [];
+    const rawShipping = Array.isArray(settings.shipping_modes) ? settings.shipping_modes : settings.shipping_options;
+    const shippingModes = Array.isArray(rawShipping) ? rawShipping.filter((m): m is string => typeof m === 'string') : [];
     const requiredAttributes: MeliRequiredAttribute[] = [];
     for (const entry of attrRaw) {
       if (!entry || typeof entry !== 'object') continue;
