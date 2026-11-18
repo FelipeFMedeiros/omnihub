@@ -104,10 +104,13 @@ export function pipelineRoutes(db: Database, runtime: PipelineRuntime, scope: (r
     .get('/api/v1/dashboard/mappings', ({ request, query }) => { return ops(request).mappings(query.limit ?? 50, query.offset ?? 0); }, { query: pagination, response: { 200: listSchema(t.Object({ id: t.String(), workspaceId: t.String(), connectionId: t.String(), productId: t.String(), marketplace: t.String(), externalItemId: t.String(), externalVariantId: t.String(), externalSku: nullableString, syncEnabled: t.String(), lastSyncedAt: nullableString, lastSyncError: nullableString, lastSyncQuantity: t.Nullable(t.Number()), sku: t.String(), implementation: t.String() })) }, detail: { tags: ['Dashboard'], security: [{ sessionCookie: [] }, { bearerAuth: [], workspaceTarget: [] }] } })
     .post('/api/v1/dashboard/mappings', async ({ request, body, status }) => {
       const context = scope(request);
-      await requireConnection(db, { ...context, connectionId: body.connectionId }, body.marketplace);
+      const connection = await requireConnection(db, { ...context, connectionId: body.connectionId }, body.marketplace);
+      if (connection?.transportMode === 'OFFICIAL_TEST_USER' && (body.externalItemId === 'MLB1234567890' || /^sandbox-/i.test(body.externalItemId))) {
+        throw new HubError(422, 'SYNTHETIC_ITEM_FORBIDDEN', 'Identificador sintético de demonstração não pode ser vinculado a conexão oficial.');
+      }
       const [product] = await db.select().from(products).where(and(eq(products.workspaceId, context.workspaceId), eq(products.id, body.productId)));
       if (!product) throw new HubError(404, 'CANONICAL_PRODUCT_NOT_FOUND', 'Produto não encontrado.');
-      validateSpokeMapping(body.marketplace,{...body,externalVariantId:body.externalVariantId ?? '',sku:product.sku});
+      validateSpokeMapping(body.marketplace,{...body,externalVariantId:body.externalVariantId ?? '',sku:product.sku},connection?.transportMode);
       const [mapping] = await db.insert(spokeMappings).values({ ...body, workspaceId: context.workspaceId, externalVariantId: body.externalVariantId ?? '' }).onConflictDoNothing().returning();
       if (!mapping) throw new HubError(409, 'SPOKE_MAPPING_CONFLICT', 'Anúncio/variação já mapeado.');
       return status(201, { id: mapping.id });

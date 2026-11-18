@@ -1,0 +1,67 @@
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$root = Join-Path $repo ('output/docker-provision-config-tests/' + [guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($root) | Out-Null
+$utf8 = New-Object Text.UTF8Encoding($false)
+$script = Join-Path $repo 'docker/provision-meli-business.ps1'
+
+function Assert-True([bool]$Condition, [string]$Message) { if (!$Condition) { throw $Message } }
+
+$ws1 = '019a0000-0000-7000-8000-000000000101'
+$ws2 = '019a0000-0000-7000-8000-000000000102'
+$owner = '019a0000-0000-7000-8000-000000000201'
+$conn = '019a0000-0000-7000-8000-000000000301'
+$passed = 0
+
+function New-FixtureFolder([string]$Name, [string]$Runtime = "NODE_ENV=development`nERP_ALLOWED_ORIGINS=http://mock-erp:3002`n", [string]$Targets = '[]', [bool]$WithKeyring = $true) {
+  $folder = Join-Path $root $Name
+  $priv = Join-Path $folder 'private'
+  [IO.Directory]::CreateDirectory($priv) | Out-Null
+  $cfg = Join-Path $folder 'docker.env'
+  [IO.File]::WriteAllText($cfg, "DOCKER_PRIVATE_DIR=$priv`n", $utf8)
+  [IO.File]::WriteAllText((Join-Path $priv 'runtime.env'), $Runtime, $utf8)
+  [IO.File]::WriteAllText((Join-Path $priv 'erp-targets.json'), $Targets, $utf8)
+  if ($WithKeyring) {
+    [IO.File]::WriteAllText((Join-Path $priv 'connection-keys.json'), '{"activeVersion":"v1","keys":{"v1":"synthetic-key-material-preserve"}}', $utf8)
+  }
+  return @{ Folder = $folder; Private = $priv; Config = $cfg }
+}
+
+function Invoke-ExpectFailure([string]$CaseName, [string[]]$ExtraArgs, [hashtable]$Fixture) {
+  $argsList = @('-NoProfile', '-File', $script, '-ConfigPath', $Fixture.Config) + $ExtraArgs
+  $ErrorActionPreference = 'Continue'
+  $out = (& powershell @argsList 2>&1 | Out-String)
+  $code = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  Assert-True ($code -ne 0) "$CaseName expected non-zero exit code."
+  Assert-True (!$out.Contains('synthetic-key-material-preserve')) "$CaseName leaked keyring material."
+  $script:passed++
+  Write-Output "PASS $CaseName"
+}
+
+$f1 = New-FixtureFolder 'reject-demo-key'
+Invoke-ExpectFailure 'reject-demo-config-key' @('-WorkspaceId', $ws1, '-OwnerUserId', $owner, '-ConnectionId', $conn, '-ExpectedSellerId', '12345', '-ErpConfigKey', 'TASK015-MOCK') $f1
+
+$f2 = New-FixtureFolder 'reject-bad-uuid'
+Invoke-ExpectFailure 'reject-invalid-uuid' @('-WorkspaceId', 'not-a-uuid', '-OwnerUserId', $owner, '-ConnectionId', $conn, '-ExpectedSellerId', '12345') $f2
+
+$f3 = New-FixtureFolder 'reject-production' "NODE_ENV=production`n"
+Invoke-ExpectFailure 'reject-production-mode' @('-WorkspaceId', $ws1, '-OwnerUserId', $owner, '-ConnectionId', $conn, '-ExpectedSellerId', '12345') $f3
+
+$f4 = New-FixtureFolder 'reject-missing-keyring' "NODE_ENV=development`n" '[]' $false
+Invoke-ExpectFailure 'reject-missing-keyring' @('-WorkspaceId', $ws1, '-OwnerUserId', $owner, '-ConnectionId', $conn, '-ExpectedSellerId', '12345') $f4
+
+$f5 = New-FixtureFolder 'reject-cross-tenant-state'
+[IO.File]::WriteAllText((Join-Path $f5.Private 'meli-business-provision.json'), (@{ workspaceId = $ws2; erpDestinationId = [guid]::NewGuid().ToString() } | ConvertTo-Json), $utf8)
+Invoke-ExpectFailure 'reject-cross-tenant-saved-state' @('-WorkspaceId', $ws1, '-OwnerUserId', $owner, '-ConnectionId', $conn, '-ExpectedSellerId', '12345') $f5
+
+$f6 = New-FixtureFolder 'reject-colliding-origin' "NODE_ENV=development`n" ('[{"workspaceId":"' + $ws2 + '","erpDestinationId":"019a0000-0000-7000-8000-000000000999","configKey":"MELI-DEDICATED-MOCK","url":"http://mock-erp-meli:3002","adminToken":"a","webhookSecret":"b"}]')
+Invoke-ExpectFailure 'reject-colliding-other-workspace-target' @('-WorkspaceId', $ws1, '-OwnerUserId', $owner, '-ConnectionId', $conn, '-ExpectedSellerId', '12345') $f6
+
+$f7 = New-FixtureFolder 'reject-existing-report'
+$existingReport = Join-Path $f7.Folder 'report.json'
+[IO.File]::WriteAllText($existingReport, '{}', $utf8)
+Invoke-ExpectFailure 'reject-overwrite-existing-report' @('-WorkspaceId', $ws1, '-OwnerUserId', $owner, '-ConnectionId', $conn, '-ExpectedSellerId', '12345', '-ReportPath', $existingReport) $f7
+
+Remove-Item -LiteralPath $root -Recurse -Force
+Write-Output "$passed provisioner configuration guard cases passed; no real containers, databases or credentials were used."

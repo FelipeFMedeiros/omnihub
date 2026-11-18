@@ -33,6 +33,9 @@ COPY packages/marketplace-adapters/tests/fixtures/meli-order-legacy.json package
 COPY apps/hub-api/src apps/hub-api/src
 COPY apps/hub-api/scripts/docker-migrate.ts apps/hub-api/scripts/docker-migrate.ts
 COPY apps/hub-api/scripts/docker-fixture.ts apps/hub-api/scripts/docker-fixture.ts
+COPY apps/hub-api/scripts/docker-provision-business.ts apps/hub-api/scripts/docker-provision-business.ts
+COPY apps/hub-api/scripts/docker-erp-ops.ts apps/hub-api/scripts/docker-erp-ops.ts
+COPY apps/hub-api/scripts/docker-meli-listing.ts apps/hub-api/scripts/docker-meli-listing.ts
 COPY apps/mock-erp/src apps/mock-erp/src
 COPY packages/database/drizzle packages/database/drizzle
 COPY --from=web-build /app/apps/web-dashboard/dist /app/site

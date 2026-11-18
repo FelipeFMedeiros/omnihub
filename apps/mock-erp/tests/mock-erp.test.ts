@@ -43,3 +43,94 @@ test('reposição ERP mantém movementId e retenta callback sem nova entrada fí
   expect(bodies[0]).toBe(bodies[1]);
   expect((await erp.handle(request('/api/v1/erp/stock/adjust', { ...body, delta: 4 }))).status).toBe(409);
 });
+
+test('TASK-018: consulta de recibos sem PII, reconciliação explícita pós-restart sem callback e validação de warehouse env', async () => {
+  const { mockConfig, parseMockWarehouse } = await import('../src/config');
+  expect(parseMockWarehouse(undefined)).toBeUndefined();
+  expect([...parseMockWarehouse('{"SKU-MELI-TESTE-01":5}')!.entries()]).toEqual([['SKU-MELI-TESTE-01', 5]]);
+  for (const invalid of ['[]', 'null', '{"":5}', '{" SKU ":5}', '{"SKU":-1}', '{"SKU":1.5}', '{bad']) {
+    expect(() => parseMockWarehouse(invalid)).toThrow();
+  }
+  const cfg = mockConfig({ MOCK_ERP_PORT: '3002', MOCK_ERP_HOST: '0.0.0.0', HUB_ERP_ALLOWED_ORIGINS: 'http://app:3000', HUB_ERP_WEBHOOK_URL: `http://app:3000/api/webhooks/erp-stock/${crypto.randomUUID()}`, MOCK_ERP_WAREHOUSE_JSON: '{"SKU-MELI-TESTE-01":5}' });
+  expect(cfg.warehouse?.get('SKU-MELI-TESTE-01')).toBe(5);
+
+  let webhookCalls = 0;
+  const erp = createMockErp({
+    adminToken: token,
+    webhookSecret: secret,
+    hubWebhookUrl: 'http://localhost/api/webhooks/erp-stock',
+    warehouse: new Map([['SKU', 5]]),
+    chaos: { minMs: 0, maxMs: 0, failureRate: 0 },
+    sleep: async () => {},
+    transport: async () => { webhookCalls++; return new Response('{}', { status: 200 }); },
+  });
+
+  expect((await erp.handle(request('/api/v1/erp/orders', undefined, 'invalid'))).status).toBe(401);
+  expect((await erp.handle(request('/api/v1/erp/reconcile', { warehouse: { SKU: 4 } }, 'invalid'))).status).toBe(401);
+
+  const singleUnit = { ...payload, valor_total: 1, itens_pedido: [{ codigo_sku: 'SKU', quantidade: 1, preco_unitario: 1 }] };
+  const confirmed = await (await erp.handle(request('/api/legacy/orders', singleUnit))).json() as { protocoloErp: string; duplicate: boolean };
+  expect(confirmed.duplicate).toBe(false);
+
+  const ordersRes = await erp.handle(request('/api/v1/erp/orders'));
+  expect(ordersRes.status).toBe(200);
+  const ordersText = await ordersRes.text();
+  expect(ordersText).not.toContain('12345678901');
+  expect(ordersText).not.toContain('01001000');
+  const ordersBody = JSON.parse(ordersText) as { data: { codigoPedido: string; protocoloErp: string; valorTotal: number }[] };
+  expect(ordersBody.data).toHaveLength(1);
+  expect(ordersBody.data[0]).toMatchObject({ codigoPedido: singleUnit.codigo_pedido, protocoloErp: confirmed.protocoloErp, valorTotal: 1 });
+
+  // Simula reinício em memória com saldo inicial 5 e restauração explícita para saldo 4 + recibo sem disparar webhook reverso.
+  const restarted = createMockErp({
+    adminToken: token,
+    webhookSecret: secret,
+    hubWebhookUrl: 'http://localhost/api/webhooks/erp-stock',
+    warehouse: new Map([['SKU', 5]]),
+    chaos: { minMs: 0, maxMs: 0, failureRate: 0 },
+    sleep: async () => {},
+    transport: async () => { webhookCalls++; return new Response('{}', { status: 200 }); },
+  });
+  const { createHash } = await import('node:crypto');
+  const { decodeLegacyErpOrder } = await import('@omnihub/marketplace-adapters');
+  const digest = createHash('sha256').update(JSON.stringify(decodeLegacyErpOrder(singleUnit))).digest('hex');
+
+  const recRes = await restarted.handle(request('/api/v1/erp/reconcile', {
+    warehouse: { SKU: 4 },
+    receipts: [{
+      codigoPedido: singleUnit.codigo_pedido,
+      digest,
+      protocoloErp: confirmed.protocoloErp,
+      origemCanal: 'MERCADO_LIVRE',
+      ufEntrega: 'SP',
+      valorTotal: 1,
+      itens: singleUnit.itens_pedido,
+      confirmedAt: new Date().toISOString(),
+    }],
+  }));
+  expect(recRes.status).toBe(200);
+  expect(webhookCalls).toBe(0);
+  expect((await readJson(await restarted.handle(request('/api/v1/erp/inventory')))).warehouse.SKU).toBe(4);
+
+  // Reentrega após reconciliação reconhece o recibo restaurado sem baixar estoque novamente.
+  const replay = await (await restarted.handle(request('/api/legacy/orders', singleUnit))).json() as { protocoloErp: string; duplicate: boolean };
+  expect(replay).toEqual({ status: 'SUCESSO', protocoloErp: confirmed.protocoloErp, duplicate: true } as unknown as typeof replay);
+  expect((await readJson(await restarted.handle(request('/api/v1/erp/inventory')))).warehouse.SKU).toBe(4);
+
+  // Conflito de protocolo/digest na reconciliação falha fechado com 409 sem mutar saldo.
+  const conflict = await restarted.handle(request('/api/v1/erp/reconcile', {
+    warehouse: { SKU: 99 },
+    receipts: [{
+      codigoPedido: singleUnit.codigo_pedido,
+      digest: '0'.repeat(64),
+      protocoloErp: confirmed.protocoloErp,
+      origemCanal: 'MERCADO_LIVRE',
+      ufEntrega: 'SP',
+      valorTotal: 1,
+      itens: singleUnit.itens_pedido,
+      confirmedAt: new Date().toISOString(),
+    }],
+  }));
+  expect(conflict.status).toBe(409);
+  expect((await readJson(await restarted.handle(request('/api/v1/erp/inventory')))).warehouse.SKU).toBe(4);
+});

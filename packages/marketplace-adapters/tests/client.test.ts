@@ -190,4 +190,109 @@ describe('cliente de leitura com transporte simulado', () => {
     await rejected(client.loadOrderNotification({ topic: 'orders_v2', resource: '/orders/123', user_id: 900000001, application_id: 123457 }), 'ADAPTER_RESOURCE_MISMATCH');
     expect(calls).toBe(0);
   });
+
+  test('TASK-018: updateStock suporta User Products (selling_address + x-version) e rejeita multi-origem ou outro dono', async () => {
+    const calls: { method: string; path: string; version: string | null; body: unknown }[] = [];
+    const client = new MeliClient({
+      ...defaults,
+      transport: async (request) => {
+        const url = new URL(request.url);
+        const bodyText = request.method === 'PUT' ? await request.text() : '';
+        calls.push({ method: request.method, path: url.pathname, version: request.headers.get('x-version'), body: bodyText ? JSON.parse(bodyText) : null });
+        if (url.pathname === '/users/me') return json({ id: 900000001, site_id: 'MLB', tags: ['test_user', 'user_product_seller', 'scalable_stock'] });
+        if (url.pathname === '/items/MLB99887766' && request.method === 'GET') return json({ id: 'MLB99887766', seller_id: 900000001, user_product_id: 'MLBU55443322' });
+        if (url.pathname === '/items/MLB99887766' && request.method === 'PUT') return json({ message: 'available_quantity is not modifiable' }, 400);
+        if (url.pathname === '/user-products/MLBU55443322/stock' && request.method === 'GET') {
+          return json({ id: 'MLBU55443322', user_id: 900000001, locations: [{ type: 'selling_address', quantity: 5 }] }, 200, { 'x-version': '42' });
+        }
+        if (url.pathname === '/user-products/MLBU55443322/stock/type/selling_address' && request.method === 'PUT') {
+          expect(request.headers.get('x-version')).toBe('42');
+          return json({}, 200);
+        }
+        return json({}, 400);
+      },
+    });
+    await client.updateStock('MLB99887766', '', 4);
+    expect(calls.find(c => c.path === '/user-products/MLBU55443322/stock/type/selling_address')).toEqual({
+      method: 'PUT',
+      path: '/user-products/MLBU55443322/stock/type/selling_address',
+      version: '42',
+      body: { quantity: 4 },
+    });
+
+    // Rejeita estoque multi-origem Full/seller_warehouse sem adivinhar depósito
+    const multiOrigin = new MeliClient({
+      ...defaults,
+      transport: async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/users/me') return json({ id: 900000001, site_id: 'MLB', tags: ['test_user', 'user_product_seller'] });
+        if (url.pathname === '/items/MLB99887766' && request.method === 'GET') return json({ id: 'MLB99887766', seller_id: 900000001, user_product_id: 'MLBU55443322' });
+        if (url.pathname === '/items/MLB99887766' && request.method === 'PUT') return json({}, 400);
+        return json({ id: 'MLBU55443322', user_id: 900000001, locations: [{ type: 'meli_facility', quantity: 5 }] }, 200, { 'x-version': '7' });
+      },
+    });
+    await rejected(multiOrigin.updateStock('MLB99887766', '', 4), 'ADAPTER_UNSUPPORTED_ORDER');
+  });
+
+  test('TASK-018: inspeção de capacidades/categoria e publicação explícita de item de teste (family_name vs title, sem retry de POST)', async () => {
+    let postCalls = 0;
+    let postedBody: Record<string, unknown> | undefined;
+    const upSellerClient = new MeliClient({
+      ...defaults,
+      transport: async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/users/me') return json({ id: 900000001, site_id: 'MLB', tags: ['test_user', 'user_product_seller', 'private_internal_tag'] });
+        if (url.pathname === '/categories/MLB3530') return json({ id: 'MLB3530', name: 'Outros', settings: { listing_allowed: true, buying_modes: ['buy_it_now'], shipping_modes: ['me2', 'custom'] } });
+        if (url.pathname === '/categories/MLB3530/attributes') return json([{ id: 'BRAND', name: 'Marca', value_type: 'string', tags: { required: true } }, { id: 'OPTIONAL_COLOR', name: 'Cor', tags: {} }]);
+        if (url.pathname === '/items' && request.method === 'POST') {
+          postCalls++;
+          postedBody = await request.json() as Record<string, unknown>;
+          return json({ id: 'MLB7766554433', seller_id: 900000001, status: 'active', category_id: 'MLB3530', price: 10, currency_id: 'BRL', available_quantity: 5, user_product_id: 'MLBU112233' }, 201);
+        }
+        return json({}, 404);
+      },
+    });
+
+    const caps = await upSellerClient.inspectSellerCapabilities();
+    expect(caps).toEqual({
+      id: '900000001',
+      siteId: 'MLB',
+      isTestUser: true,
+      userProductSeller: true,
+      scalableStock: false,
+      capabilityTags: ['test_user', 'user_product_seller'],
+    });
+    const cat = await upSellerClient.inspectCategory('MLB3530');
+    expect(cat.requiredAttributes.map(a => a.id)).toEqual(['BRAND']);
+
+    // Título comercial comum deve ser bloqueado antes de qualquer POST externo.
+    await rejected(upSellerClient.publishTestItem({ title: 'Fonte Real ATX 600W Oferta', categoryId: 'MLB3530', price: 10, availableQuantity: 5 }), 'ADAPTER_INVALID_PAYLOAD');
+    expect(postCalls).toBe(0);
+
+    const published = await upSellerClient.publishTestItem({
+      title: 'Item de Teste - Por Favor, Não Ofertar',
+      categoryId: 'MLB3530',
+      price: 10,
+      availableQuantity: 5,
+      attributes: [{ id: 'BRAND', value_name: 'Genérica' }],
+    });
+    expect(postCalls).toBe(1);
+    expect(published.modelUsed).toBe('user_products_family_name');
+    expect(postedBody?.family_name).toBe('Item de Teste - Por Favor, Não Ofertar');
+    expect(postedBody?.title).toBeUndefined();
+
+    // Falha 503 em POST /items NÃO faz retry automático para não duplicar anúncio.
+    let failPosts = 0;
+    const failingPost = new MeliClient({
+      ...defaults,
+      transport: async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/users/me') return json({ id: 900000001, site_id: 'MLB', tags: ['test_user'] });
+        if (url.pathname === '/items' && request.method === 'POST') { failPosts++; return json({}, 503); }
+        return json({});
+      },
+    });
+    await rejected(failingPost.publishTestItem({ title: 'Item de Teste - Por Favor, Não Ofertar', categoryId: 'MLB3530', price: 10, availableQuantity: 5 }), 'MELI_HTTP_ERROR');
+    expect(failPosts).toBe(1);
+  });
 });

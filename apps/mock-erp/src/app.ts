@@ -3,17 +3,27 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { decodeLegacyErpOrder, LegacyErpOrderSchema, signInternalBody, type LegacyErpOrderPayload } from '@omnihub/marketplace-adapters';
 
 export interface ChaosConfig { minMs: number; maxMs: number; failureRate: number; sequence: (200 | 503)[] }
+export interface MockErpReceiptSummary {
+  readonly codigoPedido: string;
+  readonly protocoloErp: string;
+  readonly origemCanal: string;
+  readonly ufEntrega: string;
+  readonly valorTotal: number;
+  readonly itens: readonly { codigo_sku: string; quantidade: number; preco_unitario: number }[];
+  readonly confirmedAt: string;
+}
+export type MockErpTransport = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 export interface MockErpOptions {
   adminToken: string; webhookSecret: string; hubWebhookUrl: string;
   warehouse?: ReadonlyMap<string, number>; chaos?: Partial<ChaosConfig>;
-  sleep?: (ms: number) => Promise<void>; random?: () => number; transport?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>; random?: () => number; transport?: MockErpTransport;
 }
 export function validChaos(config: ChaosConfig): boolean {
   return Number.isInteger(config.minMs) && config.minMs >= 0 && Number.isInteger(config.maxMs) && config.maxMs >= config.minMs && config.maxMs <= 10000 && config.failureRate >= 0 && config.failureRate <= 1 && config.sequence.length <= 100 && config.sequence.every(s => s === 200 || s === 503);
 }
 export function createMockErp(options: MockErpOptions) {
   const warehouse = new Map(options.warehouse ?? [['SKU-FONTE-600W', 20], ['SKU-SSD-NVME-1TB', 30], ['SKU-MEM-DDR5-16GB', 40]]);
-  const receipts = new Map<string, { digest: string; protocol: string }>();
+  const receipts = new Map<string, { digest: string; protocol: string; summary: MockErpReceiptSummary }>();
   const adjustments = new Map<string, { sku: string; delta: number; balance: number; delivered: boolean }>();
   let config: ChaosConfig = { minMs: 250, maxMs: 600, failureRate: 0.05, sequence: [], ...options.chaos };
   if (!validChaos(config) || options.adminToken.length < 32 || options.webhookSecret.length < 32) throw new Error('Configure credenciais locais e parametros validos do Mock ERP.');
@@ -46,10 +56,72 @@ export function createMockErp(options: MockErpOptions) {
       if ([...quantities].some(([sku, qty]) => (warehouse.get(sku) ?? 0) < qty)) return status(409, { error: { code: 'ERP_INSUFFICIENT_STOCK', message: 'Saldo ERP insuficiente.' } });
       for (const [sku, qty] of quantities) warehouse.set(sku, warehouse.get(sku)! - qty);
       const protocol = `FAT-${crypto.randomUUID()}`;
-      receipts.set(payload.codigo_pedido, { digest, protocol });
+      // Projeção sanitizada: nunca armazena documento_cliente ou cep_entrega na consulta administrativa.
+      const summary: MockErpReceiptSummary = {
+        codigoPedido: payload.codigo_pedido, protocoloErp: protocol, origemCanal: payload.origem_canal,
+        ufEntrega: payload.uf_entrega, valorTotal: payload.valor_total,
+        itens: payload.itens_pedido.map(item => ({ codigo_sku: item.codigo_sku, quantidade: item.quantidade, preco_unitario: item.preco_unitario })),
+        confirmedAt: new Date().toISOString(),
+      };
+      receipts.set(payload.codigo_pedido, { digest, protocol, summary });
       return { status: 'SUCESSO', protocoloErp: protocol, duplicate: false };
     }, { body: LegacyErpOrderSchema })
     .get('/api/v1/erp/inventory', () => ({ warehouse: Object.fromEntries(warehouse) }))
+    .get('/api/v1/erp/orders', () => ({
+      data: [...receipts.values()].map(entry => entry.summary),
+      adjustments: [...adjustments.entries()].map(([movementId, item]) => ({ movementId, ...item })),
+      chaos: { ...config, sequence: [...config.sequence] },
+    }))
+    .post('/api/v1/erp/reconcile', ({ body, status }) => {
+      const nextWarehouse = new Map<string, number>();
+      for (const [sku, qty] of Object.entries(body.warehouse)) {
+        if (!sku.trim() || sku !== sku.trim() || sku.length > 100 || !Number.isInteger(qty) || qty < 0 || qty > 2147483647) {
+          return status(422, { error: { code: 'INVALID_RECONCILIATION_WAREHOUSE', message: 'Saldo de reconciliacao invalido.' } });
+        }
+        nextWarehouse.set(sku, qty);
+      }
+      const nextReceipts = new Map(receipts);
+      const seenOrders = new Set<string>(), seenProtocols = new Set<string>();
+      for (const existing of receipts.values()) seenProtocols.add(existing.protocol);
+      for (const item of body.receipts ?? []) {
+        if (seenOrders.has(item.codigoPedido)) return status(409, { error: { code: 'ERP_RECONCILIATION_CONFLICT', message: 'Recibo duplicado na reconciliacao.' } });
+        seenOrders.add(item.codigoPedido);
+        const current = receipts.get(item.codigoPedido);
+        if (current) {
+          if (current.digest !== item.digest || current.protocol !== item.protocoloErp) {
+            return status(409, { error: { code: 'ERP_RECONCILIATION_CONFLICT', message: 'Recibo diverge do historico em memoria.' } });
+          }
+          continue;
+        }
+        if (seenProtocols.has(item.protocoloErp)) return status(409, { error: { code: 'ERP_RECONCILIATION_CONFLICT', message: 'Protocolo ja associado a outro pedido.' } });
+        seenProtocols.add(item.protocoloErp);
+        const { digest, ...summary } = item;
+        nextReceipts.set(item.codigoPedido, { digest, protocol: item.protocoloErp, summary });
+      }
+      warehouse.clear();
+      for (const [sku, qty] of nextWarehouse) warehouse.set(sku, qty);
+      receipts.clear();
+      for (const [code, entry] of nextReceipts) receipts.set(code, entry);
+      return { status: 'RECONCILIADO', warehouse: Object.fromEntries(warehouse), restoredReceipts: receipts.size };
+    }, {
+      body: t.Object({
+        warehouse: t.Record(t.String({ minLength: 1, maxLength: 100 }), t.Integer({ minimum: 0, maximum: 2147483647 })),
+        receipts: t.Optional(t.Array(t.Object({
+          codigoPedido: t.String({ minLength: 1, maxLength: 200 }),
+          digest: t.String({ pattern: '^[0-9a-f]{64}$' }),
+          protocoloErp: t.String({ pattern: '^FAT-[A-Za-z0-9-]{1,200}$' }),
+          origemCanal: t.String({ minLength: 1 }),
+          ufEntrega: t.String({ pattern: '^[A-Z]{2}$' }),
+          valorTotal: t.Number({ minimum: 0 }),
+          itens: t.Array(t.Object({
+            codigo_sku: t.String({ minLength: 1, maxLength: 100 }),
+            quantidade: t.Integer({ minimum: 1, maximum: 2147483647 }),
+            preco_unitario: t.Number({ minimum: 0 }),
+          }, { additionalProperties: false }), { minItems: 1 }),
+          confirmedAt: t.String({ minLength: 1 }),
+        }, { additionalProperties: false }), { maxItems: 1000 })),
+      }, { additionalProperties: false }),
+    })
     .post('/api/v1/erp/chaos-config', ({ body, status }) => {
       const candidate = { ...config, ...body };
       if (!validChaos(candidate)) return status(422, { error: { code: 'INVALID_CHAOS_CONFIG', message: 'Parametros de caos invalidos.' } });

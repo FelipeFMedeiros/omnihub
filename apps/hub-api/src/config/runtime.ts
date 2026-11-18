@@ -27,10 +27,10 @@ export interface PipelineRuntime {
   smoke?: (externalOrderId?: string) => ReturnType<MeliGateway['smoke']>;
   connectionRuntime?: ConnectionRuntime;
 }
-export function validateTargetBindings(targets: readonly ErpTargetBinding[]) {
+export function validateTargetBindings(targets: readonly ErpTargetBinding[], allowedOrigins?: string) {
   const destinations = new Set<string>(), urls = new Set<string>(), secrets = new Set<string>();
   for (const target of targets) {
-    const endpoint = approvedErpOrigin(target.url);
+    const endpoint = approvedErpOrigin(target.url, allowedOrigins);
     if (destinations.has(target.erpDestinationId) || urls.has(endpoint) || secrets.has(target.webhookSecret) || target.adminToken.length < 32 || target.webhookSecret.length < 32) throw new Error('ERP targets require dedicated endpoints, unique secrets and destination identities');
     destinations.add(target.erpDestinationId); urls.add(endpoint); secrets.add(target.webhookSecret);
   }

@@ -20,6 +20,98 @@ export interface MeliTokens {
   readonly userId: string;
   readonly expiresAt: number;
 }
+export interface MeliSellerCapabilities {
+  readonly id: string;
+  readonly siteId: string;
+  readonly isTestUser: boolean;
+  readonly userProductSeller: boolean;
+  readonly scalableStock: boolean;
+  readonly capabilityTags: readonly string[];
+}
+export interface MeliCategoryPrediction {
+  readonly categoryId: string;
+  readonly categoryName: string;
+  readonly domainId: string | null;
+  readonly domainName: string | null;
+}
+export interface MeliRequiredAttribute {
+  readonly id: string;
+  readonly name: string;
+  readonly valueType: string;
+  readonly allowedValues: readonly string[];
+}
+export interface MeliCategoryInspection {
+  readonly categoryId: string;
+  readonly name: string;
+  readonly listingAllowed: boolean;
+  readonly buyingModes: readonly string[];
+  readonly shippingModes: readonly string[];
+  readonly minimumPrice: number | null;
+  readonly maximumPrice: number | null;
+  readonly requiredAttributes: readonly MeliRequiredAttribute[];
+}
+export interface MeliItemVariationSummary {
+  readonly id: string;
+  readonly availableQuantity: number;
+  readonly price: number | null;
+  readonly userProductId: string | null;
+}
+export interface MeliItemInspection {
+  readonly id: string;
+  readonly sellerId: string;
+  readonly title: string | null;
+  readonly familyName: string | null;
+  readonly categoryId: string;
+  readonly status: string;
+  readonly price: number;
+  readonly currencyId: string;
+  readonly availableQuantity: number;
+  readonly userProductId: string | null;
+  readonly freeShipping: boolean;
+  readonly shippingMode: string | null;
+  readonly localPickUp: boolean;
+  readonly variations: readonly MeliItemVariationSummary[];
+  readonly stockModel: 'classic_item' | 'user_product_selling_address' | 'unsupported_multi_origin';
+  readonly xVersionPresent: boolean;
+  readonly stockLocations: readonly { type: string; quantity: number }[];
+}
+export interface MeliTestItemAttributeInput {
+  readonly id: string;
+  readonly value_name?: string | null;
+  readonly value_id?: string | null;
+}
+export interface MeliTestItemPublishInput {
+  readonly title: string;
+  readonly categoryId: string;
+  readonly price: number;
+  readonly availableQuantity: number;
+  readonly listingTypeId?: 'gold_special' | 'free' | 'gold_pro';
+  readonly condition?: 'new' | 'used';
+  readonly pictureUrls?: readonly string[];
+  readonly attributes?: readonly MeliTestItemAttributeInput[];
+  readonly titleMode?: 'auto' | 'classic' | 'family_name';
+  readonly localPickUp?: boolean;
+  readonly freeShipping?: boolean;
+}
+export interface MeliPublishedTestItem {
+  readonly id: string;
+  readonly sellerId: string;
+  readonly status: string;
+  readonly categoryId: string;
+  readonly price: number;
+  readonly currencyId: string;
+  readonly availableQuantity: number;
+  readonly userProductId: string | null;
+  readonly permalink: string | null;
+  readonly variations: readonly MeliItemVariationSummary[];
+  readonly modelUsed: 'classic_title' | 'user_products_family_name';
+}
+
+const KNOWN_CAPABILITY_TAGS = new Set(['test_user', 'user_product_seller', 'scalable_stock', 'normal', 'mshops']);
+export function isSafeMeliTestListingTitle(title: string): boolean {
+  const normalized = title.trim();
+  return normalized.length >= 12 && normalized.length <= 60 && /item\s+de\s+teste/i.test(normalized) && /n[aã]o\s+(?:ofertar|comprar)/i.test(normalized);
+}
 export interface MeliClientOptions {
   readonly clientId: string;
   readonly clientSecret: string;
@@ -88,31 +180,39 @@ export class MeliClient {
     if (this.#options.expectedSellerId && userId !== this.#options.expectedSellerId) throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Autorização não corresponde ao vendedor configurado.', 403);
   }
 
-  async #request(path: string, accessToken?: string, form?: URLSearchParams, stockBody?: { available_quantity: number } | { site_id: 'MLB' }, jsonMethod: 'PUT' | 'POST' = 'PUT'): Promise<{ status: number; body: unknown }> {
-    const retryable = form === undefined && !(stockBody && jsonMethod === 'POST');
+  async #request(
+    path: string,
+    accessToken?: string,
+    form?: URLSearchParams,
+    jsonBody?: Record<string, unknown>,
+    jsonMethod: 'PUT' | 'POST' = 'PUT',
+    extraHeaders?: Record<string, string>,
+  ): Promise<{ status: number; body: unknown; headers: Headers }> {
+    const retryable = form === undefined && !(jsonBody && jsonMethod === 'POST');
     for (let attempt = 0; ; attempt++) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
       let waitMs = 0;
       try {
         const response = await this.#transport(new Request(`https://api.mercadolibre.com${path}`, {
-          method: form ? 'POST' : stockBody ? jsonMethod : 'GET', redirect: 'error', signal: controller.signal,
+          method: form ? 'POST' : jsonBody ? jsonMethod : 'GET', redirect: 'error', signal: controller.signal,
           headers: {
             Accept: 'application/json', ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
             ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
-            ...(stockBody ? { 'Content-Type': 'application/json' } : {}),
+            ...(jsonBody ? { 'Content-Type': 'application/json' } : {}),
             ...(path.startsWith('/shipments/') ? { 'x-format-new': 'true' } : {}),
-          }, ...(form ? { body: form.toString() } : stockBody ? { body: JSON.stringify(stockBody) } : {}),
+            ...(extraHeaders ?? {}),
+          }, ...(form ? { body: form.toString() } : jsonBody ? { body: JSON.stringify(jsonBody) } : {}),
         }));
-        if (response.ok) return { status: response.status, body: await readJson(response) };
+        if (response.ok) return { status: response.status, body: await readJson(response), headers: response.headers };
         await response.body?.cancel();
-        if (!retryable || attempt >= 2 || (response.status !== 429 && response.status < 500)) return { status: response.status, body: undefined };
+        if (!retryable || attempt >= 2 || (response.status !== 429 && response.status < 500)) return { status: response.status, body: undefined, headers: response.headers };
         const retryAfter = response.headers.get('Retry-After');
         if (retryAfter) {
           const seconds = Number(retryAfter);
           waitMs = Number.isFinite(seconds) ? Math.max(0, seconds * 1000) : Math.max(0, Date.parse(retryAfter) - this.#now());
           // Não retentar cedo quando o servidor pede uma espera fora do orçamento local.
-          if (!Number.isFinite(waitMs) || waitMs > 5000) return { status: response.status, body: undefined };
+          if (!Number.isFinite(waitMs) || waitMs > 5000) return { status: response.status, body: undefined, headers: response.headers };
         } else waitMs = 200 * 2 ** attempt + Math.floor((this.#options.random ?? Math.random)() * 100);
       } catch (error) {
         if (error instanceof AdapterError) throw error;
@@ -164,7 +264,7 @@ export class MeliClient {
     finally { this.#refreshing = undefined; }
   }
 
-  async #get(path: string): Promise<unknown> {
+  async #getWithHeaders(path: string): Promise<{ body: unknown; headers: Headers }> {
     let tokens = this.#tokens;
     if (!tokens || tokens.expiresAt <= this.#now() + 30_000) tokens = await this.#refresh();
     let result = await this.#request(path, tokens.accessToken);
@@ -174,7 +274,11 @@ export class MeliClient {
       result = await this.#request(path, replacement.accessToken);
     }
     if (result.status < 200 || result.status >= 300) throw new AdapterError('MELI_HTTP_ERROR', HTTP_ERROR, result.status);
-    return result.body;
+    return { body: result.body, headers: result.headers };
+  }
+
+  async #get(path: string): Promise<unknown> {
+    return (await this.#getWithHeaders(path)).body;
   }
 
   async getCurrentUser(): Promise<{ id: string; siteId: string; isTestUser: boolean }> {
@@ -184,6 +288,33 @@ export class MeliClient {
       this.#checkOwner(externalId(user.id));
       return { id: externalId(user.id), siteId: user.site_id, isTestUser: user.tags.includes('test_user') };
     } catch (error) { if (error instanceof AdapterError && error.code === 'ADAPTER_RESOURCE_MISMATCH') throw error; return invalidResponse(); }
+  }
+
+  async inspectSellerCapabilities(): Promise<MeliSellerCapabilities> {
+    const raw = await this.#get('/users/me');
+    let user: ReturnType<typeof decodeMeliIdentity>;
+    try { user = decodeMeliIdentity(raw); } catch { return invalidResponse(); }
+    const id = externalId(user.id);
+    this.#checkOwner(id);
+    return {
+      id, siteId: user.site_id, isTestUser: user.tags.includes('test_user'),
+      userProductSeller: user.tags.includes('user_product_seller'),
+      scalableStock: user.tags.includes('scalable_stock'),
+      capabilityTags: user.tags.filter(tag => KNOWN_CAPABILITY_TAGS.has(tag)),
+    };
+  }
+
+  #resolveUserProductId(item: Record<string, unknown>, variantId: string): string | null {
+    if (variantId) {
+      const normalized = externalId(variantId);
+      if (Array.isArray(item.variations)) {
+        const match = item.variations.find((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object' && 'id' in entry && externalId(entry.id) === normalized));
+        if (!match) throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Variação não pertence ao anúncio informado.', 404);
+        return typeof match.user_product_id === 'string' && /^MLBU[0-9]+$/.test(match.user_product_id) ? match.user_product_id : null;
+      }
+      return null;
+    }
+    return typeof item.user_product_id === 'string' && /^MLBU[0-9]+$/.test(item.user_product_id) ? item.user_product_id : null;
   }
 
   async updateStock(itemId: string, variantId: string, availableQuantity: number): Promise<void> {
@@ -198,11 +329,214 @@ export class MeliClient {
     if (!item || typeof item !== 'object' || !('seller_id' in item) || externalId(item.seller_id) !== identity.id) {
       throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Anúncio não pertence ao vendedor esperado.', 403);
     }
+    const userProductId = this.#resolveUserProductId(item as Record<string, unknown>, variantId);
     let token = this.#tokens;
     if (!token || token.expiresAt <= this.#now() + 30000) token = await this.#refresh();
     const path = `/items/${itemId}${variantId ? `/variations/${externalId(variantId)}` : ''}`;
     const result = await this.#request(path, token.accessToken, undefined, { available_quantity: availableQuantity });
+    if (result.status >= 200 && result.status < 300) return;
+    // Em contas migradas para User Products com estoque distribuído (selling_address),
+    // PUT /items retorna 400/403/422 e exige PUT /user-products/:id/stock/type/selling_address com x-version.
+    if ([400, 403, 422].includes(result.status) && userProductId) {
+      const stockRes = await this.#getWithHeaders(`/user-products/${userProductId}/stock`);
+      const stock = stockRes.body;
+      const version = stockRes.headers.get('x-version')?.trim() ?? '';
+      if (!stock || typeof stock !== 'object' || !('id' in stock) || stock.id !== userProductId || !('user_id' in stock)) return invalidResponse();
+      if (externalId(stock.user_id) !== identity.id) throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Estoque User Product não pertence ao vendedor esperado.', 403);
+      const locations = 'locations' in stock && Array.isArray(stock.locations) ? stock.locations : [];
+      const hasSellingAddress = locations.some((loc): loc is Record<string, unknown> => Boolean(loc && typeof loc === 'object' && loc.type === 'selling_address'));
+      const hasMultiNode = locations.some((loc): loc is Record<string, unknown> => Boolean(loc && typeof loc === 'object' && (loc.type === 'seller_warehouse' || loc.type === 'meli_facility')));
+      if (!/^[0-9]+$/.test(version) || !hasSellingAddress || hasMultiNode) {
+        throw new AdapterError('ADAPTER_UNSUPPORTED_ORDER', 'Modelo de estoque distribuído do anúncio exige configuração específica ou sincronização desabilitada.', 422);
+      }
+      let fresh = this.#tokens;
+      if (!fresh || fresh.expiresAt <= this.#now() + 30000) fresh = await this.#refresh();
+      const upResult = await this.#request(`/user-products/${userProductId}/stock/type/selling_address`, fresh.accessToken, undefined, { quantity: availableQuantity }, 'PUT', { 'x-version': version });
+      if (upResult.status >= 200 && upResult.status < 300) return;
+      throw new AdapterError('MELI_HTTP_ERROR', HTTP_ERROR, upResult.status);
+    }
+    throw new AdapterError('MELI_HTTP_ERROR', HTTP_ERROR, result.status);
+  }
+
+  async predictCategories(query: string): Promise<MeliCategoryPrediction[]> {
+    const trimmed = query.trim();
+    if (!trimmed || trimmed.length > 120) throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Informe termo de predição de categoria válido.');
+    const raw = await this.#get(`/sites/MLB/domain_discovery/search?q=${encodeURIComponent(trimmed)}`);
+    if (!Array.isArray(raw)) return invalidResponse();
+    return raw.flatMap((entry): MeliCategoryPrediction[] => {
+      if (!entry || typeof entry !== 'object') return [];
+      const item = entry as Record<string, unknown>;
+      if (typeof item.category_id !== 'string' || !/^MLB[0-9]+$/.test(item.category_id) || typeof item.category_name !== 'string') return [];
+      return [{
+        categoryId: item.category_id, categoryName: item.category_name,
+        domainId: typeof item.domain_id === 'string' ? item.domain_id : null,
+        domainName: typeof item.domain_name === 'string' ? item.domain_name : null,
+      }];
+    });
+  }
+
+  async inspectCategory(categoryId: string): Promise<MeliCategoryInspection> {
+    if (!/^MLB[0-9]+$/.test(categoryId)) throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Categoria MLB inválida.');
+    const [catRaw, attrRaw] = await Promise.all([this.#get(`/categories/${categoryId}`), this.#get(`/categories/${categoryId}/attributes`)]);
+    if (!catRaw || typeof catRaw !== 'object' || !Array.isArray(attrRaw)) return invalidResponse();
+    const cat = catRaw as Record<string, unknown>;
+    const settings = cat.settings && typeof cat.settings === 'object' ? cat.settings as Record<string, unknown> : {};
+    const buyingModes = Array.isArray(settings.buying_modes) ? settings.buying_modes.filter((m): m is string => typeof m === 'string') : [];
+    const shippingModes = Array.isArray(settings.shipping_modes) ? settings.shipping_modes.filter((m): m is string => typeof m === 'string') : [];
+    const requiredAttributes: MeliRequiredAttribute[] = [];
+    for (const entry of attrRaw) {
+      if (!entry || typeof entry !== 'object') continue;
+      const attr = entry as Record<string, unknown>;
+      const tags = attr.tags && typeof attr.tags === 'object' ? attr.tags as Record<string, unknown> : {};
+      if (tags.required !== true && tags.catalog_required !== true) continue;
+      if (typeof attr.id !== 'string' || typeof attr.name !== 'string') continue;
+      const values = Array.isArray(attr.values) ? attr.values.flatMap((v): string[] => (v && typeof v === 'object' && typeof (v as Record<string, unknown>).name === 'string' ? [(v as Record<string, unknown>).name as string] : [])).slice(0, 10) : [];
+      requiredAttributes.push({ id: attr.id, name: attr.name, valueType: typeof attr.value_type === 'string' ? attr.value_type : 'string', allowedValues: values });
+    }
+    return {
+      categoryId, name: typeof cat.name === 'string' ? cat.name : categoryId,
+      listingAllowed: settings.listing_allowed !== false,
+      buyingModes, shippingModes,
+      minimumPrice: typeof settings.minimum_price === 'number' ? settings.minimum_price : null,
+      maximumPrice: typeof settings.maximum_price === 'number' ? settings.maximum_price : null,
+      requiredAttributes,
+    };
+  }
+
+  async inspectItem(itemId: string): Promise<MeliItemInspection> {
+    if (!/^MLB[0-9]+$/.test(itemId)) throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Identificador de anúncio MLB inválido.');
+    const identity = await this.getCurrentUser();
+    if (!this.#options.expectedSellerId || identity.id !== this.#options.expectedSellerId || !identity.isTestUser || identity.siteId !== 'MLB') {
+      throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Inspeção habilitada somente para vendedor de teste esperado.', 403);
+    }
+    const raw = await this.#get(`/items/${itemId}`);
+    if (!raw || typeof raw !== 'object' || !('seller_id' in raw) || externalId(raw.seller_id) !== identity.id) {
+      throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Anúncio não pertence ao vendedor esperado.', 403);
+    }
+    const item = raw as Record<string, unknown>;
+    const variations: MeliItemVariationSummary[] = Array.isArray(item.variations) ? item.variations.flatMap((entry): MeliItemVariationSummary[] => {
+      if (!entry || typeof entry !== 'object' || !('id' in entry)) return [];
+      const v = entry as Record<string, unknown>;
+      return [{
+        id: externalId(v.id),
+        availableQuantity: typeof v.available_quantity === 'number' && Number.isInteger(v.available_quantity) ? v.available_quantity : 0,
+        price: typeof v.price === 'number' ? v.price : null,
+        userProductId: typeof v.user_product_id === 'string' && /^MLBU[0-9]+$/.test(v.user_product_id) ? v.user_product_id : null,
+      }];
+    }) : [];
+    const userProductId = typeof item.user_product_id === 'string' && /^MLBU[0-9]+$/.test(item.user_product_id) ? item.user_product_id : variations[0]?.userProductId ?? null;
+    let stockModel: MeliItemInspection['stockModel'] = 'classic_item';
+    let xVersionPresent = false;
+    let stockLocations: { type: string; quantity: number }[] = [];
+    if (userProductId) {
+      try {
+        const stockRes = await this.#getWithHeaders(`/user-products/${userProductId}/stock`);
+        const stock = stockRes.body;
+        const version = stockRes.headers.get('x-version')?.trim() ?? '';
+        xVersionPresent = /^[0-9]+$/.test(version);
+        if (stock && typeof stock === 'object' && 'locations' in stock && Array.isArray(stock.locations)) {
+          stockLocations = stock.locations.flatMap((loc): { type: string; quantity: number }[] => {
+            if (!loc || typeof loc !== 'object') return [];
+            const l = loc as Record<string, unknown>;
+            if (typeof l.type !== 'string' || typeof l.quantity !== 'number') return [];
+            return [{ type: l.type, quantity: l.quantity }];
+          });
+          const hasSelling = stockLocations.some(l => l.type === 'selling_address');
+          const hasMulti = stockLocations.some(l => l.type === 'seller_warehouse' || l.type === 'meli_facility');
+          if (hasMulti) stockModel = 'unsupported_multi_origin';
+          else if (hasSelling && xVersionPresent) stockModel = 'user_product_selling_address';
+        }
+      } catch (error) {
+        if (!(error instanceof AdapterError && error.code === 'MELI_HTTP_ERROR' && error.status === 404)) throw error;
+      }
+    }
+    const shipping = item.shipping && typeof item.shipping === 'object' ? item.shipping as Record<string, unknown> : {};
+    return {
+      id: typeof item.id === 'string' ? item.id : itemId,
+      sellerId: identity.id,
+      title: typeof item.title === 'string' ? item.title : null,
+      familyName: typeof item.family_name === 'string' ? item.family_name : null,
+      categoryId: typeof item.category_id === 'string' ? item.category_id : '',
+      status: typeof item.status === 'string' ? item.status : 'unknown',
+      price: typeof item.price === 'number' ? item.price : Number(item.price ?? 0),
+      currencyId: typeof item.currency_id === 'string' ? item.currency_id : 'BRL',
+      availableQuantity: typeof item.available_quantity === 'number' && Number.isInteger(item.available_quantity) ? item.available_quantity : 0,
+      userProductId,
+      freeShipping: shipping.free_shipping === true,
+      shippingMode: typeof shipping.mode === 'string' ? shipping.mode : null,
+      localPickUp: shipping.local_pick_up === true,
+      variations, stockModel, xVersionPresent, stockLocations,
+    };
+  }
+
+  /** Utilitário explícito para publicar exatamente um item identificado como teste em conta test_user MLB. Sem retry de POST. */
+  async publishTestItem(input: MeliTestItemPublishInput): Promise<MeliPublishedTestItem> {
+    if (!isSafeMeliTestListingTitle(input.title)) {
+      throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Título do anúncio deve identificar explicitamente Item de Teste - Não Ofertar.');
+    }
+    if (!/^MLB[0-9]+$/.test(input.categoryId) || !Number.isFinite(input.price) || input.price <= 0 || Math.round(input.price * 100) !== Number((input.price * 100).toFixed(4)) || !Number.isInteger(input.availableQuantity) || input.availableQuantity < 1 || input.availableQuantity > 1000) {
+      throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Categoria, preço ou quantidade do anúncio de teste inválidos.');
+    }
+    const capabilities = await this.inspectSellerCapabilities();
+    if (!this.#options.expectedSellerId || capabilities.id !== this.#options.expectedSellerId || !capabilities.isTestUser || capabilities.siteId !== 'MLB') {
+      throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Publicação de teste permitida exclusivamente para vendedor test_user MLB esperado.', 403);
+    }
+    const useFamilyName = input.titleMode === 'family_name' || (input.titleMode !== 'classic' && capabilities.userProductSeller);
+    const body: Record<string, unknown> = {
+      ...(useFamilyName ? { family_name: input.title.trim() } : { title: input.title.trim() }),
+      category_id: input.categoryId,
+      price: input.price,
+      currency_id: 'BRL',
+      available_quantity: input.availableQuantity,
+      buying_mode: 'buy_it_now',
+      condition: input.condition ?? 'new',
+      listing_type_id: input.listingTypeId ?? 'gold_special',
+      ...(input.pictureUrls?.length ? { pictures: input.pictureUrls.map(source => ({ source })) } : {}),
+      ...(input.attributes?.length ? { attributes: input.attributes } : {}),
+      ...(input.localPickUp !== undefined || input.freeShipping !== undefined ? {
+        shipping: { ...(input.localPickUp !== undefined ? { local_pick_up: input.localPickUp } : {}), ...(input.freeShipping !== undefined ? { free_shipping: input.freeShipping } : {}) },
+      } : {}),
+    };
+    let token = this.#tokens;
+    if (!token || token.expiresAt <= this.#now() + 30000) token = await this.#refresh();
+    const result = await this.#request('/items', token.accessToken, undefined, body, 'POST');
     if (result.status < 200 || result.status >= 300) throw new AdapterError('MELI_HTTP_ERROR', HTTP_ERROR, result.status);
+    const created = result.body;
+    if (!created || typeof created !== 'object' || !('id' in created) || typeof created.id !== 'string' || !/^MLB[0-9]+$/.test(created.id) || !('seller_id' in created) || externalId(created.seller_id) !== capabilities.id) {
+      return invalidResponse();
+    }
+    const item = created as Record<string, unknown>;
+    const variations: MeliItemVariationSummary[] = Array.isArray(item.variations) ? item.variations.flatMap((entry): MeliItemVariationSummary[] => {
+      if (!entry || typeof entry !== 'object' || !('id' in entry)) return [];
+      const v = entry as Record<string, unknown>;
+      return [{
+        id: externalId(v.id),
+        availableQuantity: typeof v.available_quantity === 'number' && Number.isInteger(v.available_quantity) ? v.available_quantity : 0,
+        price: typeof v.price === 'number' ? v.price : null,
+        userProductId: typeof v.user_product_id === 'string' && /^MLBU[0-9]+$/.test(v.user_product_id) ? v.user_product_id : null,
+      }];
+    }) : [];
+    return {
+      id: item.id as string, sellerId: capabilities.id,
+      status: typeof item.status === 'string' ? item.status : 'active',
+      categoryId: typeof item.category_id === 'string' ? item.category_id : input.categoryId,
+      price: typeof item.price === 'number' ? item.price : input.price,
+      currencyId: typeof item.currency_id === 'string' ? item.currency_id : 'BRL',
+      availableQuantity: typeof item.available_quantity === 'number' && Number.isInteger(item.available_quantity) ? item.available_quantity : input.availableQuantity,
+      userProductId: typeof item.user_product_id === 'string' && /^MLBU[0-9]+$/.test(item.user_product_id) ? item.user_product_id : null,
+      permalink: typeof item.permalink === 'string' ? item.permalink : null,
+      variations,
+      modelUsed: useFamilyName ? 'user_products_family_name' : 'classic_title',
+    };
+  }
+
+  async pauseTestItem(itemId: string): Promise<{ id: string; status: 'paused' }> {
+    await this.inspectItem(itemId);
+    let token = this.#tokens;
+    if (!token || token.expiresAt <= this.#now() + 30000) token = await this.#refresh();
+    const result = await this.#request(`/items/${itemId}`, token.accessToken, undefined, { status: 'paused' }, 'PUT');
+    if (result.status < 200 || result.status >= 300) throw new AdapterError('MELI_HTTP_ERROR', HTTP_ERROR, result.status);
+    return { id: itemId, status: 'paused' };
   }
 
   /** Utilitário explícito de preparação; nunca chamado pelo worker. Sem retry de POST. */

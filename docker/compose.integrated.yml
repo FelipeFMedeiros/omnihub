@@ -1,4 +1,4 @@
-name: omnihub-task015
+name: ${COMPOSE_PROJECT_NAME:-omnihub-task015}
 x-image: &image
   image: ${OMNIHUB_IMAGE:-omnihub-integrated:task015}
 x-runtime: &runtime

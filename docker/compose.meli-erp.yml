@@ -1,0 +1,16 @@
+# Dedicated Mock ERP instance for the official Mercado Livre business scenario (TASK-018).
+# Never shares warehouse, receipts, admin token or HMAC secret with the synthetic demo mock-erp.
+services:
+  mock-erp-meli:
+    image: ${OMNIHUB_IMAGE:-omnihub-integrated:task015}
+    init: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    env_file: ${DOCKER_PRIVATE_DIR:?Run docker/setup.ps1}/mock-meli.env
+    command: [bun, apps/mock-erp/src/index.ts]
+    healthcheck:
+      test: [CMD, bun, -e, "const r=await fetch('http://127.0.0.1:3002/health');process.exit(r.ok?0:1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
