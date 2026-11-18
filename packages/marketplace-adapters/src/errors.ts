@@ -4,9 +4,31 @@ export type AdapterErrorCode =
   | 'IR_SEMANTIC_VALIDATION_ERROR' | 'MELI_INVALID_CONFIGURATION' | 'MELI_OAUTH_CALLBACK_REJECTED'
   | 'MELI_NETWORK_ERROR' | 'MELI_HTTP_ERROR' | 'MELI_INVALID_RESPONSE' | 'MELI_TOKEN_PERSISTENCE_FAILED' | 'REAUTH_REQUIRED';
 
-/** Mensagens estáticas: nunca inclui corpo externo, URL, token ou causa do fetch. */
+export interface AdapterErrorCauseItem {
+  readonly department?: string;
+  readonly causeId?: number;
+  readonly type: 'error' | 'warning';
+  readonly code: string;
+  readonly references: readonly string[];
+  readonly message?: string;
+}
+
+export interface AdapterErrorDiagnostics {
+  readonly httpStatus: number;
+  readonly externalError?: string;
+  readonly externalCode?: string;
+  readonly externalMessage?: string;
+  readonly causes: readonly AdapterErrorCauseItem[];
+}
+
+/** Mensagens estáticas em `message` para rotas públicas: nunca inclui corpo externo bruto, URL, token ou causa do fetch. Diagnóstico estruturado/sanitizado fica restrito a `diagnostics` para uso operacional. */
 export class AdapterError extends Error {
-  constructor(readonly code: AdapterErrorCode, message: string, readonly status = 422) {
+  constructor(
+    readonly code: AdapterErrorCode,
+    message: string,
+    readonly status = 422,
+    readonly diagnostics?: AdapterErrorDiagnostics,
+  ) {
     super(message);
     this.name = 'AdapterError';
   }

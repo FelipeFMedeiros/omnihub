@@ -143,7 +143,7 @@ Para facilitar a inspeção visual do Mock ERP sem ampliar agora a TASK-018 para
   - Em estoque distribuído (`selling_address`), a atualização de saldo exige `GET /user-products/:id/stock` (capturando header `x-version`) seguido de `PUT /user-products/:id/stock/type/selling_address` com `x-version` e `{"quantity": N}`. Estoques multi-nó (`seller_warehouse` / `meli_facility` Full) exigem sincronização desabilitada (`syncEnabled = 'N'`) nesta PoC.
 - **Integridade da IR**: `order.total_amount` deve corresponder à soma de `unit_price * quantity` em `BRL`, e os recursos `/orders/:id`, `/shipments/:id` (`x-format-new: true`) e `/orders/billing-info/MLB/:id` devem fornecer nome, e-mail, CPF/CNPJ e endereço de entrega. Dados omitidos pela API oficial resultam em rejeição auditável (`ADAPTER_ENRICHMENT_REQUIRED`), nunca em invenção de PII.
 
-### Passo 2 — Inspecionar capacidades do vendedor e publicar 1 anúncio de teste
+### Passo 2 — Inspecionar capacidades do vendedor, conferir anúncios existentes, validar `/items/validate` e publicar 1 anúncio de teste
 
 **Opção A — Via custódia oficial do Hub (sem copiar tokens):**
 
@@ -156,28 +156,42 @@ bun run docker:meli-listing -- `
   -ConnectionId UUID_CONEXAO_OFICIAL `
   -ExpectedSellerId ID_VENDEDOR_TESTE
 
-# 2.2 Inspecionar categoria e atributos obrigatórios antes de publicar
+# 2.2 Listar anúncios existentes do vendedor de teste antes de publicar ou repetir (valida ownership e busca por SKU/título de teste)
+bun run docker:meli-listing -- `
+  -Action list-items `
+  -Sku SKU-MELI-TESTE-01 `
+  -WorkspaceId UUID_WORKSPACE `
+  -OwnerUserId UUID_PROPRIETARIO `
+  -ConnectionId UUID_CONEXAO_OFICIAL `
+  -ExpectedSellerId ID_VENDEDOR_TESTE
+
+# 2.3 Inspecionar categoria e atributos obrigatórios/condicionais (MLB9198 suporta carrier/custom; MLB3530 suporta custom)
 bun run docker:meli-listing -- `
   -Action inspect-category `
-  -CategoryId MLB3530 `
+  -CategoryId MLB9198 `
   -WorkspaceId UUID_WORKSPACE `
   -OwnerUserId UUID_PROPRIETARIO `
   -ConnectionId UUID_CONEXAO_OFICIAL `
   -ExpectedSellerId ID_VENDEDOR_TESTE
 
-# 2.3 Validar plano de publicação (dry-run, sem POST externo)
+# 2.4 Validar localmente + executar validação oficial POST /items/validate (sem criar anúncio e sem retry de POST)
+# -UseAppTestPicture utiliza o asset público HTTPS próprio do Hub (/assets/omnihub-logo-CX7a0rgN.png, 1254x1254 px PNG RGB)
 bun run docker:meli-listing -- `
-  -Action dry-run-publish `
-  -CategoryId MLB3530 `
+  -Action validate-publish `
+  -CategoryId MLB9198 `
+  -AttributesFile output/task-018/private/official-cycle/test-item-attributes.json `
+  -UseAppTestPicture `
   -WorkspaceId UUID_WORKSPACE `
   -OwnerUserId UUID_PROPRIETARIO `
   -ConnectionId UUID_CONEXAO_OFICIAL `
   -ExpectedSellerId ID_VENDEDOR_TESTE
 
-# 2.4 Publicar exatamente 1 anúncio de teste (R$ 10,00, 5 unidades, sem retry de POST)
+# 2.5 Publicar exatamente 1 anúncio de teste (R$ 10,00, 5 unidades, family_name no modelo User Products, bloqueando duplicata se já existir item)
 bun run docker:meli-listing -- `
   -Action publish `
-  -CategoryId MLB3530 `
+  -CategoryId MLB9198 `
+  -AttributesFile output/task-018/private/official-cycle/test-item-attributes.json `
+  -UseAppTestPicture `
   -ConfirmPublish `
   -WorkspaceId UUID_WORKSPACE `
   -OwnerUserId UUID_PROPRIETARIO `
@@ -185,7 +199,7 @@ bun run docker:meli-listing -- `
   -ExpectedSellerId ID_VENDEDOR_TESTE
 ```
 
-*(Caso a categoria exija atributos adicionais em `missingRequiredAttributes`, passe `-AttributesJson '[{"id":"BRAND","value_name":"Generica"}]'` no `dry-run-publish` e no `publish`.)*
+*(Diferença entre `dry-run-publish` e `validate-publish`: `dry-run-publish` realiza apenas checagem estática local e de metadados de categoria, onde `missingRequiredAttributes = []` **não** garante aceite de `POST /items`; já `validate-publish` executa `POST /items/validate` oficial no Mercado Livre preservando `status` HTTP e `diagnostics.causes` sanitizados sem vazar tokens/PII. Em `publish`, se `list-items` detectar anúncio compatível já existente na conta do vendedor, a operação aborta com `409 EXISTING_MELI_ITEM_FOUND` antes do `POST /items`.)*
 
 **Opção B — Publicação manual no painel do vendedor de teste (identificada como manual):**
 1. Autenticar no Mercado Livre com o **vendedor de teste** (perfil de navegador separado do comprador).
@@ -204,7 +218,20 @@ bun run docker:meli-listing -- `
 
 ### Passo 3 — Criar vínculo real no Hub (`MLB...` → `SKU-MELI-TESTE-01`)
 
-1. No painel do Hub (origem HTTPS canônica ativa), abrir **Estoque** $\rightarrow$ `SKU-MELI-TESTE-01` $\rightarrow$ **Vincular anúncio**.
+Você pode criar o vínculo pelo navegador (validando sessão `HttpOnly`, `Origin`, `X-CSRF-Token` e `Turnstile`) ou via comando custodiado `bind-item` (que inspeciona o anúncio na API oficial sob `ConnectionCredentialStore`, recusa anúncio de outro vendedor com `403 ADAPTER_RESOURCE_MISMATCH` e seleciona `syncEnabled` compatível com o `stockModel`):
+
+```powershell
+bun run docker:meli-listing -- `
+  -Action bind-item `
+  -ItemId MLB_REAL_CRIADO `
+  -Sku SKU-MELI-TESTE-01 `
+  -WorkspaceId UUID_WORKSPACE `
+  -OwnerUserId UUID_PROPRIETARIO `
+  -ConnectionId UUID_CONEXAO_OFICIAL `
+  -ExpectedSellerId ID_VENDEDOR_TESTE
+```
+
+1. Pelo painel do Hub (origem HTTPS canônica ativa), abrir **Estoque** $\rightarrow$ `SKU-MELI-TESTE-01` $\rightarrow$ **Vincular anúncio**.
 2. Selecionar a loja oficial `MERCADO_LIVRE` (`OFFICIAL_TEST_USER`), informar o `MLB...` real obtido no Passo 2 e `variation_id` se o item possuir variação.
 3. Manter `Sincronização de saldo = Habilitada` (`syncEnabled = 'Y'`) quando `stockModel` for `classic_item` ou `user_product_selling_address`. Caso o anúncio utilize `unsupported_multi_origin` (`seller_warehouse` / `meli_facility` Full), selecione `Desabilitada` (`syncEnabled = 'N'`): o pedido de entrada continuará sendo resolvido para `SKU-MELI-TESTE-01`, reservado e faturado no Mock ERP dedicado, porém **sem atualização automática de saldo de saída no Mercado Livre**.
 
