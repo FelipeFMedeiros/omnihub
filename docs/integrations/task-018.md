@@ -278,6 +278,27 @@ bun run docker:erp -- -WorkspaceId UUID_WORKSPACE -Action orders
 bun run docker:erp -- -WorkspaceId UUID_WORKSPACE -Action reconcile-check
 ```
 
+### Diagnóstico e retomada segura de pedido oficial com erro HTTP / permissão (`MELI_HTTP_ERROR`)
+
+Caso o pedido oficial chegue como `FAILED / REJECTED / MELI_HTTP_ERROR` (por exemplo, `GET /orders/:id` `200`, mas `GET /orders/billing-info/MLB/:id` bloqueado com `403 PA_UNAUTHORIZED_RESULT_FROM_POLICIES` pelo `PolicyAgent` quando a permissão funcional *"Faturamento de uma venda"* não está habilitada no DevCenter):
+
+1. **Não repetir compra**, **não resetar estoque/ledger** e **não publicar saldo `5` do Hub sobre o anúncio** (a venda oficial já pode ter reduzido o saldo externo do anúncio para `4`).
+2. Conferir o diagnóstico sanitizado no próprio Hub (`GET /api/v1/dashboard/processings` e `/api/v1/dashboard/processings/:id`, ou no **Inspetor do pipeline** na UI), preservando `diagnostics` (`httpStatus`, `logicalEndpoint`, `externalCode`, `blockedBy` e `causes`) sem expor tokens ou PII.
+3. Após o ajuste legítimo no DevCenter (e eventual reautorização OAuth caso o provedor exija novo grant), validar o pedido em modo **somente leitura (`GET`)** sob a custódia do Hub antes de reprocessar:
+
+```powershell
+bun run docker:meli-listing -- `
+  -Action inspect-order `
+  -OrderId ID_PEDIDO_OFICIAL `
+  -WorkspaceId UUID_WORKSPACE `
+  -OwnerUserId UUID_PROPRIETARIO `
+  -ConnectionId UUID_CONEXAO_OFICIAL `
+  -ExpectedSellerId ID_VENDEDOR_TESTE
+```
+
+4. Confirmar `billingInfoProbe.httpStatus: 200` e conferir `irReadiness.readyForDirectCanonicalIr` (observando que pedidos `no_shipping` / `not_specified` sem `shipping.id` nem `buyer.email` falham fechado com `422 ADAPTER_ENRICHMENT_REQUIRED` enquanto a IR exigir endereço de entrega e e-mail).
+5. Solicitar **uma única retomada** do **último** `processingId` falho via mecanismo existente (`POST /api/v1/dashboard/processings/<processingId>/retry` ou botão **"Solicitar nova execução"** no Inspetor do pipeline), preservando os traces históricos anteriores. Caso mais de um job falho tenha sido recebido para o mesmo `externalOrderId`, o índice único de `canonical_orders` garante idempotência (`DUPLICATE` sem dupla reserva).
+
 ---
 
 ## 5. Reversão e limpeza segura

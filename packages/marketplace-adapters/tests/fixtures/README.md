@@ -26,6 +26,13 @@ resposta da conta do autor.
 - `meli-order-enriched.json`: pedido moderno + entrega + faturamento + perfil
   suplementar autorizado **simulado**. O e-mail é uma precondição deste caso,
   não um dado garantido pela API. O teste sem perfil demonstra a rejeição.
+- `meli-order-no-shipping-403.json`: fixture sintética sanitizada baseada no
+  formato real observado em `GET /orders/:id` sob `shipping.mode = not_specified`
+  (`tags: ["no_shipping", "paid", "not_delivered", "test_order"]`, `shipping: { id: null }`,
+  `buyer.email` omitido e `buyer.billing_info.id` presente) combinado com a resposta
+  `403 PA_UNAUTHORIZED_RESULT_FROM_POLICIES` (`blocked_by: "PolicyAgent"`) em
+  `GET /orders/billing-info/MLB/:id` e a projeção esperada após liberação da permissão
+  funcional de faturamento (mantendo IDs e dados pessoais estritamente sintéticos).
 
 IDs, documentos, endereço, nome, telefone e preços foram inventados para teste;
 e-mail usa o domínio reservado `example.invalid`. Nenhuma conta foi criada com

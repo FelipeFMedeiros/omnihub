@@ -1,0 +1,63 @@
+{
+  "order": {
+    "id": 2000000000000003,
+    "date_created": "2026-11-18T03:49:33.000-04:00",
+    "last_updated": "2026-11-18T03:51:09.000-04:00",
+    "date_closed": "2026-11-18T03:49:34.000-04:00",
+    "pack_id": null,
+    "buying_mode": "buy_equals_pay",
+    "shipping_cost": null,
+    "total_amount": 10,
+    "paid_amount": 10,
+    "currency_id": "BRL",
+    "status": "paid",
+    "tags": ["no_shipping", "paid", "not_delivered", "test_order"],
+    "static_tags": ["test_order"],
+    "context": { "channel": "marketplace", "site": "MLB", "flows": [] },
+    "seller": { "id": 900000001 },
+    "buyer": {
+      "id": 900000002,
+      "nickname": "TESTUSER_SYNTHETIC_BUYER",
+      "first_name": "Comprador",
+      "last_name": "Teste",
+      "billing_info": { "id": "700000002" }
+    },
+    "shipping": { "id": null },
+    "order_items": [
+      {
+        "item": {
+          "id": "MLB1234567890",
+          "title": "Item De Teste - Por Favor, Não Ofertar",
+          "category_id": "MLB9198",
+          "variation_id": null,
+          "seller_sku": "SKU-MELI-TESTE-01",
+          "user_product_id": "MLBU112233"
+        },
+        "quantity": 1,
+        "unit_price": 10,
+        "currency_id": "BRL"
+      }
+    ]
+  },
+  "billingInfoForbidden": {
+    "status": 403,
+    "body": {
+      "blocked_by": "PolicyAgent",
+      "code": "PA_UNAUTHORIZED_RESULT_FROM_POLICIES",
+      "message": "At least one policy returned UNAUTHORIZED.",
+      "status": 403
+    }
+  },
+  "billingInfoAuthorized": {
+    "site_id": "MLB",
+    "buyer": {
+      "cust_id": 900000002,
+      "billing_info": {
+        "name": "Comprador",
+        "last_name": "Teste",
+        "identification": { "type": "CPF", "number": "123.456.789-01" }
+      }
+    },
+    "seller": { "cust_id": 900000001 }
+  }
+}

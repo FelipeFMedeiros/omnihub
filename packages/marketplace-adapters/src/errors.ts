@@ -5,6 +5,29 @@ export type AdapterErrorCode =
   | 'MELI_NETWORK_ERROR' | 'MELI_HTTP_ERROR' | 'MELI_INVALID_RESPONSE' | 'MELI_TOKEN_PERSISTENCE_FAILED' | 'REAUTH_REQUIRED'
   | 'MELI_ITEM_UNDER_REVIEW' | 'MELI_ITEM_BLOCKED_OR_MODERATED' | 'MELI_ITEM_OUT_OF_STOCK' | 'MELI_ITEM_CLOSED' | 'MELI_ITEM_ACTIVATION_FAILED';
 
+export type MeliLogicalEndpoint =
+  | '/oauth/token'
+  | '/users/me'
+  | '/users/:id'
+  | '/users/:id/items/search'
+  | '/users/:id/shipping_preferences'
+  | '/users/:id/applications/:appId'
+  | '/users/test_user'
+  | '/items'
+  | '/items/:id'
+  | '/items/:id/variations/:variationId'
+  | '/items/validate'
+  | '/user-products/:id'
+  | '/user-products/:id/stock'
+  | '/user-products/:id/stock/type/selling_address'
+  | '/sites/MLB/domain_discovery/search'
+  | '/categories/:id'
+  | '/categories/:id/attributes'
+  | '/orders/:id'
+  | '/shipments/:id'
+  | '/orders/billing-info/MLB/:id'
+  | 'unknown_meli_endpoint';
+
 export interface AdapterErrorCauseItem {
   readonly department?: string;
   readonly causeId?: number;
@@ -16,8 +39,10 @@ export interface AdapterErrorCauseItem {
 
 export interface AdapterErrorDiagnostics {
   readonly httpStatus: number;
+  readonly logicalEndpoint?: string;
   readonly externalError?: string;
   readonly externalCode?: string;
+  readonly blockedBy?: string;
   readonly externalMessage?: string;
   readonly causes: readonly AdapterErrorCauseItem[];
 }
@@ -29,6 +54,7 @@ export class AdapterError extends Error {
     message: string,
     readonly status = 422,
     readonly diagnostics?: AdapterErrorDiagnostics,
+    readonly partialRaw?: unknown,
   ) {
     super(message);
     this.name = 'AdapterError';

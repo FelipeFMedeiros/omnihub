@@ -1,6 +1,6 @@
 import { requireConnection, requireDestination, requireWorkspace, type WorkspaceContext } from './context';
 import { canonicalOrders, erpAttempts, erpDispatches, pipelineJobs, products, spokeMappings, type Database } from '@omnihub/database';
-import { inspectCanonicalSnapshot, inspectErpSnapshot, inspectRawSnapshot, inspectTransformations } from '@omnihub/marketplace-adapters';
+import { extractPersistedJobDiagnostics, inspectCanonicalSnapshot, inspectErpSnapshot, inspectRawSnapshot, inspectTransformations } from '@omnihub/marketplace-adapters';
 import { createHash } from 'node:crypto';
 import { and, asc, desc, eq, gte, inArray, lte } from 'drizzle-orm';
 import { HubError } from '../errors';
@@ -17,7 +17,7 @@ export class OperationsService {
   async jobs(limit: number, offset: number) {
     await requireWorkspace(this.db, this.context);
     const rows = await this.db.select().from(pipelineJobs).where(eq(pipelineJobs.workspaceId, this.context.workspaceId)).orderBy(desc(pipelineJobs.createdAt), desc(pipelineJobs.id)).limit(limit).offset(offset);
-    return { data: rows.map(j => ({ id: j.id, connectionId: j.connectionId, orderId: j.orderId, source: j.source, transportMode: j.transportMode, externalOrderId: j.externalOrderId, state: j.state, outcome: j.outcome, errorCode: j.errorCode, receiptCount: j.receiptCount, createdAt: j.createdAt.toISOString(), finishedAt: j.finishedAt?.toISOString() ?? null })), limit, offset };
+    return { data: rows.map(j => ({ id: j.id, connectionId: j.connectionId, orderId: j.orderId, source: j.source, transportMode: j.transportMode, externalOrderId: j.externalOrderId, state: j.state, outcome: j.outcome, errorCode: j.errorCode, diagnostics: extractPersistedJobDiagnostics(j.rawSnapshot), receiptCount: j.receiptCount, createdAt: j.createdAt.toISOString(), finishedAt: j.finishedAt?.toISOString() ?? null })), limit, offset };
   }
   async trace(id: string) {
     await requireWorkspace(this.db, this.context);
@@ -27,6 +27,7 @@ export class OperationsService {
     const [dispatch] = job.orderId ? await this.db.select().from(erpDispatches).where(and(eq(erpDispatches.workspaceId, this.context.workspaceId), eq(erpDispatches.orderId, job.orderId))) : [];
     const [order] = job.orderId ? await this.db.select({ status: canonicalOrders.status }).from(canonicalOrders).where(and(eq(canonicalOrders.workspaceId, this.context.workspaceId), eq(canonicalOrders.id, job.orderId))) : [];
     return { processingId: job.id, connectionId: job.connectionId, orderId: job.orderId, source: job.source, transportMode: job.transportMode, state: job.state, outcome: job.outcome, errorCode: job.errorCode,
+      diagnostics: extractPersistedJobDiagnostics(job.rawSnapshot),
       createdAt: job.createdAt.toISOString(), finishedAt: job.finishedAt?.toISOString() ?? null,
       snapshots: { raw: inspectRawSnapshot(job.source, job.rawSnapshot), canonical: inspectCanonicalSnapshot(job.canonicalSnapshot), erp: inspectErpSnapshot(job.erpSnapshot) },
       timingsMs: job.timings, dispatchState: dispatch?.state ?? 'NOT_STARTED',

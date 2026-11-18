@@ -1,8 +1,16 @@
 import { Type } from '@sinclair/typebox';
-import { AdapterError, type AdapterErrorCauseItem, type AdapterErrorDiagnostics } from '../errors';
+import { AdapterError, type AdapterErrorCauseItem, type AdapterErrorDiagnostics, type MeliLogicalEndpoint } from '../errors';
 import { validateMeliCallback, type MeliAuthorizationAttempt } from './oauth';
-import { decoder, decodeMeliBillingInfo, decodeMeliIdentity, decodeMeliOrder, decodeMeliShipment, externalId } from './schemas';
-import { parseMeliOrderNotification, type MeliOrderInput } from './parser';
+import { decoder, decodeMeliBillingInfo, decodeMeliIdentity, decodeMeliOrder, decodeMeliShipment, externalId, type MeliBillingInfo, type MeliShipment } from './schemas';
+import {
+  analyzeMeliOrderIrReadiness,
+  buildOrderEnrichmentDiagnostics,
+  parseMeliOrderNotification,
+  selectPrimaryMeliEnrichmentError,
+  type MeliCanonicalMissingField,
+  type MeliOrderEnrichmentDiagnostics,
+  type MeliOrderInput,
+} from './parser';
 
 const decodeTokenResponse = decoder(Type.Object({
   access_token: Type.String({ minLength: 1 }), refresh_token: Type.String({ minLength: 1 }),
@@ -260,6 +268,68 @@ export interface MeliTestItemActivationResult {
   readonly before: MeliItemInspection;
   readonly after: MeliItemInspection;
 }
+export interface MeliOrderEndpointProbeResult {
+  readonly logicalEndpoint: MeliLogicalEndpoint;
+  readonly called: boolean;
+  readonly httpStatus: number | null;
+  readonly ok: boolean;
+  readonly skipReason?: 'NO_SHIPPING_ID_IN_ORDER' | 'NO_BILLING_INFO_ID_IN_ORDER';
+  readonly ownershipVerified?: boolean;
+  readonly diagnostics: AdapterErrorDiagnostics | null;
+}
+export interface MeliOrderSanitizedSummary {
+  readonly id: string;
+  readonly packId: string | null;
+  readonly status: string;
+  readonly dateCreated: string;
+  readonly currencyId: string;
+  readonly totalAmount: number;
+  readonly buyingMode: string | null;
+  readonly tags: readonly string[];
+  readonly staticTags: readonly string[];
+  readonly isTestOrder: boolean;
+  readonly sellerId: string;
+  readonly sellerMatchesExpected: boolean;
+  readonly buyerId: string;
+  readonly hasBuyerFirstName: boolean;
+  readonly hasBuyerLastName: boolean;
+  readonly hasBuyerEmail: boolean;
+  readonly hasBuyerPhone: boolean;
+  readonly billingInfoId: string | null;
+  readonly hasEmbeddedDocType: boolean;
+  readonly hasEmbeddedDocNumber: boolean;
+  readonly shippingId: string | null;
+  readonly hasEmbeddedReceiverAddress: boolean;
+  readonly items: readonly {
+    readonly itemId: string;
+    readonly variationId: string | null;
+    readonly title: string;
+    readonly sellerSku: string | null;
+    readonly quantity: number;
+    readonly unitPrice: number;
+    readonly currencyId: string;
+  }[];
+}
+export interface MeliOrderIrReadinessDiagnosis {
+  readonly readyForDirectCanonicalIr: boolean;
+  readonly missingCanonicalFields: readonly MeliCanonicalMissingField[];
+  readonly blockingReasons: readonly string[];
+  readonly summary: string;
+}
+export interface MeliOrderDiagnosticInspection {
+  readonly seller: {
+    readonly id: string;
+    readonly siteId: string;
+    readonly isTestUser: boolean;
+    readonly matchesExpectedSeller: boolean;
+  };
+  readonly orderProbe: MeliOrderEndpointProbeResult;
+  readonly shipmentProbe: MeliOrderEndpointProbeResult;
+  readonly billingInfoProbe: MeliOrderEndpointProbeResult;
+  readonly applicationScopes: readonly string[] | null;
+  readonly order: MeliOrderSanitizedSummary;
+  readonly irReadiness: MeliOrderIrReadinessDiagnosis;
+}
 
 const KNOWN_CAPABILITY_TAGS = new Set(['test_user', 'user_product_seller', 'scalable_stock', 'normal', 'mshops']);
 const VALID_SEARCH_STATUSES = new Set(['active', 'paused', 'under_review', 'payment_required', 'inactive', 'closed']);
@@ -298,7 +368,10 @@ export function sanitizeMeliDiagnosticText(raw: string): string {
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
     .replace(/\b(access_token|refresh_token|client_secret|code_verifier|authorization|cookie|set-cookie|password|secret|code|state)\s*([:=])\s*[^\s,;)"'\]]+/gi, '$1$2[REDACTED]')
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]')
-    .replace(/\b\d{11,14}\b/g, '[REDACTED_DOC]')
+    .replace(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g, '[REDACTED_DOC]')
+    .replace(/\b\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}\b/g, '[REDACTED_DOC]')
+    .replace(/\b\d{5}-\d{3}\b/g, '[REDACTED_CEP]')
+    .replace(/\b\d{8,}\b/g, '[REDACTED_DOC]')
     .replace(/\s+/g, ' ')
     .trim();
   return cleaned.length > 240 ? `${cleaned.slice(0, 237)}...` : cleaned;
@@ -314,6 +387,15 @@ function safeIdentifier(value: unknown, maxLength = 80): string | undefined {
   return trimmed;
 }
 
+function safeScopeIdentifier(value: unknown, maxLength = 100): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLength) return undefined;
+  if (!/^[A-Za-z0-9_.:/-]+$/.test(trimmed) || trimmed.includes('//')) return undefined;
+  if (/^(?:APP_USR|TG-|Bearer|eyJ)/i.test(trimmed)) return undefined;
+  return trimmed;
+}
+
 function extractSafeIdentifierList(raw: unknown, maxItems = 30, maxLength = 80): string[] {
   if (!Array.isArray(raw)) return [];
   const out: string[] = [];
@@ -325,13 +407,53 @@ function extractSafeIdentifierList(raw: unknown, maxItems = 30, maxLength = 80):
   return out;
 }
 
+function extractSafeScopeList(raw: unknown, maxItems = 40, maxLength = 100): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (out.length >= maxItems) break;
+    const scope = safeScopeIdentifier(entry, maxLength);
+    if (scope && !out.includes(scope)) out.push(scope);
+  }
+  return out;
+}
+
+export function resolveMeliLogicalEndpoint(path: string): MeliLogicalEndpoint {
+  const pathname = (path.split('?')[0] ?? '').trim();
+  if (pathname === '/oauth/token') return '/oauth/token';
+  if (pathname === '/users/me') return '/users/me';
+  if (pathname === '/users/test_user') return '/users/test_user';
+  if (/^\/users\/[1-9][0-9]*\/items\/search$/.test(pathname)) return '/users/:id/items/search';
+  if (/^\/users\/[1-9][0-9]*\/shipping_preferences$/.test(pathname)) return '/users/:id/shipping_preferences';
+  if (/^\/users\/[1-9][0-9]*\/applications\/[1-9][0-9]*$/.test(pathname)) return '/users/:id/applications/:appId';
+  if (/^\/users\/[1-9][0-9]*$/.test(pathname)) return '/users/:id';
+  if (pathname === '/items') return '/items';
+  if (pathname === '/items/validate') return '/items/validate';
+  if (/^\/items\/MLB[0-9]+\/variations\/[1-9][0-9]*$/.test(pathname)) return '/items/:id/variations/:variationId';
+  if (/^\/items\/MLB[0-9]+$/.test(pathname)) return '/items/:id';
+  if (/^\/user-products\/MLBU[0-9]+\/stock\/type\/selling_address$/.test(pathname)) return '/user-products/:id/stock/type/selling_address';
+  if (/^\/user-products\/MLBU[0-9]+\/stock$/.test(pathname)) return '/user-products/:id/stock';
+  if (/^\/user-products\/MLBU[0-9]+$/.test(pathname)) return '/user-products/:id';
+  if (pathname === '/sites/MLB/domain_discovery/search') return '/sites/MLB/domain_discovery/search';
+  if (/^\/categories\/MLB[0-9]+\/attributes$/.test(pathname)) return '/categories/:id/attributes';
+  if (/^\/categories\/MLB[0-9]+$/.test(pathname)) return '/categories/:id';
+  if (/^\/orders\/billing-info\/MLB\/[1-9][0-9]*$/.test(pathname)) return '/orders/billing-info/MLB/:id';
+  if (/^\/orders\/[1-9][0-9]*$/.test(pathname)) return '/orders/:id';
+  if (/^\/shipments\/[1-9][0-9]*$/.test(pathname)) return '/shipments/:id';
+  return 'unknown_meli_endpoint';
+}
+
 export function extractMeliErrorDiagnostics(
   status: number,
   body: unknown,
-  options?: { readonly isAuthEndpoint?: boolean },
+  options?: { readonly isAuthEndpoint?: boolean; readonly logicalEndpoint?: MeliLogicalEndpoint },
 ): AdapterErrorDiagnostics {
   if (options?.isAuthEndpoint) {
-    return { httpStatus: status, causes: [] };
+    return {
+      httpStatus: status,
+      ...(options.logicalEndpoint ? { logicalEndpoint: options.logicalEndpoint } : {}),
+      causes: [],
+    };
   }
   const isAuthStatus = status === 401 || status === 403;
   const authFallbackMessage = status === 401
@@ -343,6 +465,7 @@ export function extractMeliErrorDiagnostics(
   if (!body || typeof body !== 'object') {
     return {
       httpStatus: status,
+      ...(options?.logicalEndpoint ? { logicalEndpoint: options.logicalEndpoint } : {}),
       ...(authFallbackMessage ? { externalMessage: authFallbackMessage } : {}),
       causes: [],
     };
@@ -350,7 +473,8 @@ export function extractMeliErrorDiagnostics(
 
   const raw = body as Record<string, unknown>;
   const externalError = safeIdentifier(raw.error, 80);
-  const externalCode = safeIdentifier(raw.code, 80) ?? safeIdentifier(raw.blocked_by, 80);
+  const blockedBy = safeIdentifier(raw.blocked_by, 80);
+  const externalCode = safeIdentifier(raw.code, 80) ?? blockedBy;
   const externalMessage = isAuthStatus
     ? authFallbackMessage
     : typeof raw.message === 'string' && raw.message.trim().length > 0
@@ -394,8 +518,10 @@ export function extractMeliErrorDiagnostics(
 
   return {
     httpStatus: status,
+    ...(options?.logicalEndpoint ? { logicalEndpoint: options.logicalEndpoint } : {}),
     ...(externalError ? { externalError } : {}),
     ...(externalCode ? { externalCode } : {}),
+    ...(blockedBy ? { blockedBy } : {}),
     ...(externalMessage ? { externalMessage } : {}),
     causes,
   };
@@ -933,12 +1059,20 @@ export class MeliClient {
     if (this.#options.expectedSellerId && userId !== this.#options.expectedSellerId) throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Autorização não corresponde ao vendedor configurado.', 403);
   }
 
-  #httpError(result: { status: number; body: unknown }, isAuthEndpoint = false): AdapterError {
+  #httpError(
+    result: { status: number; body: unknown; logicalEndpoint?: MeliLogicalEndpoint },
+    isAuthEndpoint = false,
+    partialRaw?: unknown,
+  ): AdapterError {
     return new AdapterError(
       'MELI_HTTP_ERROR',
       HTTP_ERROR,
       result.status,
-      extractMeliErrorDiagnostics(result.status, result.body, { isAuthEndpoint }),
+      extractMeliErrorDiagnostics(result.status, result.body, {
+        isAuthEndpoint,
+        ...(result.logicalEndpoint ? { logicalEndpoint: result.logicalEndpoint } : {}),
+      }),
+      partialRaw,
     );
   }
 
@@ -950,7 +1084,8 @@ export class MeliClient {
     jsonMethod: 'PUT' | 'POST' = 'PUT',
     extraHeaders?: Record<string, string>,
     allowRetry?: boolean,
-  ): Promise<{ status: number; body: unknown; headers: Headers }> {
+  ): Promise<{ status: number; body: unknown; headers: Headers; logicalEndpoint: MeliLogicalEndpoint }> {
+    const logicalEndpoint = resolveMeliLogicalEndpoint(path);
     const retryable = allowRetry !== undefined ? allowRetry : (form === undefined && !(jsonBody && jsonMethod === 'POST'));
     const allowEmptyOk = jsonMethod === 'POST' && path === '/items/validate';
     for (let attempt = 0; ; attempt++) {
@@ -968,14 +1103,14 @@ export class MeliClient {
             ...(extraHeaders ?? {}),
           }, ...(form ? { body: form.toString() } : jsonBody ? { body: JSON.stringify(jsonBody) } : {}),
         }));
-        if (response.ok) return { status: response.status, body: await readJson(response, allowEmptyOk), headers: response.headers };
+        if (response.ok) return { status: response.status, body: await readJson(response, allowEmptyOk), headers: response.headers, logicalEndpoint };
         if (!retryable || attempt >= 2 || (response.status !== 429 && response.status < 500)) {
           if (form) {
             await response.body?.cancel();
-            return { status: response.status, body: undefined, headers: response.headers };
+            return { status: response.status, body: undefined, headers: response.headers, logicalEndpoint };
           }
           const errorBody = await readErrorJson(response);
-          return { status: response.status, body: errorBody, headers: response.headers };
+          return { status: response.status, body: errorBody, headers: response.headers, logicalEndpoint };
         }
         const retryAfter = response.headers.get('Retry-After');
         if (retryAfter) {
@@ -984,13 +1119,21 @@ export class MeliClient {
           // Não retentar cedo quando o servidor pede uma espera fora do orçamento local.
           if (!Number.isFinite(waitMs) || waitMs > 5000) {
             const errorBody = await readErrorJson(response);
-            return { status: response.status, body: errorBody, headers: response.headers };
+            return { status: response.status, body: errorBody, headers: response.headers, logicalEndpoint };
           }
         } else waitMs = 200 * 2 ** attempt + Math.floor((this.#options.random ?? Math.random)() * 100);
         await response.body?.cancel();
       } catch (error) {
         if (error instanceof AdapterError) throw error;
-        if (!retryable || attempt >= 2) throw new AdapterError('MELI_NETWORK_ERROR', 'Falha ou timeout na comunicação externa.', 503);
+        if (!retryable || attempt >= 2) {
+          throw new AdapterError('MELI_NETWORK_ERROR', 'Falha ou timeout na comunicação externa.', 503, {
+            httpStatus: 503,
+            logicalEndpoint,
+            externalError: 'network_error',
+            externalMessage: 'Falha ou timeout na comunicação externa.',
+            causes: [],
+          });
+        }
         waitMs = 200 * 2 ** attempt + Math.floor((this.#options.random ?? Math.random)() * 100);
       } finally { clearTimeout(timer); }
       await this.#sleep(waitMs);
@@ -1776,23 +1919,316 @@ export class MeliClient {
   async loadOrderInput(id: string): Promise<MeliOrderInput> {
     const order = await this.getOrder(id);
     let shipment: unknown, billingInfo: unknown;
-    if (order.shipping?.id) shipment = await this.#get(`/shipments/${externalId(order.shipping.id)}`);
-    if (order.buyer.billing_info?.id) billingInfo = await this.#get(`/orders/billing-info/MLB/${externalId(order.buyer.billing_info.id)}`);
-    if (shipment !== undefined) {
-      let resource: ReturnType<typeof decodeMeliShipment>;
-      try { resource = decodeMeliShipment(shipment); } catch { return invalidResponse(); }
-      if (externalId(resource.id) !== externalId(order.shipping?.id) || externalId(resource.destination.receiver_id) !== externalId(order.buyer.id)) {
-        throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Entrega não corresponde ao pedido consultado.', 403);
+    let decodedShipment: MeliShipment | undefined;
+    let decodedBilling: MeliBillingInfo | undefined;
+    let shipmentError: AdapterErrorDiagnostics | undefined;
+    let billingInfoError: AdapterErrorDiagnostics | undefined;
+
+    if (order.shipping?.id) {
+      try {
+        shipment = await this.#get(`/shipments/${externalId(order.shipping.id)}`);
+        try {
+          decodedShipment = decodeMeliShipment(shipment);
+        } catch {
+          return invalidResponse();
+        }
+        if (externalId(decodedShipment.id) !== externalId(order.shipping.id) || externalId(decodedShipment.destination.receiver_id) !== externalId(order.buyer.id)) {
+          throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Entrega não corresponde ao pedido consultado.', 403);
+        }
+      } catch (error) {
+        if (error instanceof AdapterError && error.code === 'MELI_HTTP_ERROR' && (error.status === 403 || error.status === 404)) {
+          shipmentError = error.diagnostics ?? { httpStatus: error.status, logicalEndpoint: '/shipments/:id', causes: [] };
+        } else if (error instanceof AdapterError && (error.code === 'MELI_HTTP_ERROR' || error.code === 'MELI_NETWORK_ERROR')) {
+          const errDiag = error.diagnostics ?? { httpStatus: error.status, logicalEndpoint: '/shipments/:id', causes: [] };
+          const enrichmentDiagnostics: MeliOrderEnrichmentDiagnostics = { shipmentError: errDiag };
+          const combined = buildOrderEnrichmentDiagnostics(order, undefined, undefined, undefined, enrichmentDiagnostics, error.message);
+          throw new AdapterError(error.code, error.message, error.status, combined, { order, enrichmentDiagnostics });
+        } else {
+          throw error;
+        }
       }
     }
-    if (billingInfo !== undefined) {
-      let resource: ReturnType<typeof decodeMeliBillingInfo>;
-      try { resource = decodeMeliBillingInfo(billingInfo); } catch { return invalidResponse(); }
-      if (externalId(resource.buyer.cust_id) !== externalId(order.buyer.id) || externalId(resource.seller.cust_id) !== externalId(order.seller.id)) {
-        throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Faturamento não corresponde ao pedido consultado.', 403);
+
+    if (order.buyer.billing_info?.id) {
+      try {
+        billingInfo = await this.#get(`/orders/billing-info/MLB/${externalId(order.buyer.billing_info.id)}`);
+        try {
+          decodedBilling = decodeMeliBillingInfo(billingInfo);
+        } catch {
+          return invalidResponse();
+        }
+        if (externalId(decodedBilling.buyer.cust_id) !== externalId(order.buyer.id) || externalId(decodedBilling.seller.cust_id) !== externalId(order.seller.id)) {
+          throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Faturamento não corresponde ao pedido consultado.', 403);
+        }
+      } catch (error) {
+        if (error instanceof AdapterError && error.code === 'MELI_HTTP_ERROR' && (error.status === 403 || error.status === 404)) {
+          billingInfoError = error.diagnostics ?? { httpStatus: error.status, logicalEndpoint: '/orders/billing-info/MLB/:id', causes: [] };
+        } else if (error instanceof AdapterError && (error.code === 'MELI_HTTP_ERROR' || error.code === 'MELI_NETWORK_ERROR')) {
+          const errDiag = error.diagnostics ?? { httpStatus: error.status, logicalEndpoint: '/orders/billing-info/MLB/:id', causes: [] };
+          const enrichmentDiagnostics: MeliOrderEnrichmentDiagnostics = {
+            ...(shipmentError ? { shipmentError } : {}),
+            billingInfoError: errDiag,
+          };
+          const primaryError = selectPrimaryMeliEnrichmentError(enrichmentDiagnostics) ?? errDiag;
+          const combined = buildOrderEnrichmentDiagnostics(order, decodedShipment, undefined, undefined, enrichmentDiagnostics, error.message);
+          throw new AdapterError(
+            primaryError.httpStatus === 401 ? 'MELI_HTTP_ERROR' : error.code,
+            error.message,
+            primaryError.httpStatus,
+            combined,
+            { order, ...(shipment !== undefined ? { shipment } : {}), enrichmentDiagnostics },
+          );
+        } else {
+          throw error;
+        }
       }
     }
-    return { order, ...(shipment === undefined ? {} : { shipment }), ...(billingInfo === undefined ? {} : { billingInfo }) };
+
+    if (shipmentError || billingInfoError) {
+      const enrichmentDiagnostics: MeliOrderEnrichmentDiagnostics = {
+        ...(shipmentError ? { shipmentError } : {}),
+        ...(billingInfoError ? { billingInfoError } : {}),
+      };
+      const primaryError = selectPrimaryMeliEnrichmentError(enrichmentDiagnostics)!;
+      const combinedDiagnostics = buildOrderEnrichmentDiagnostics(
+        order,
+        decodedShipment,
+        decodedBilling,
+        undefined,
+        enrichmentDiagnostics,
+        primaryError.externalMessage ?? HTTP_ERROR,
+      );
+      throw new AdapterError(
+        'MELI_HTTP_ERROR',
+        HTTP_ERROR,
+        primaryError.httpStatus,
+        combinedDiagnostics,
+        {
+          order,
+          ...(shipment !== undefined ? { shipment } : {}),
+          ...(billingInfo !== undefined ? { billingInfo } : {}),
+          enrichmentDiagnostics,
+        },
+      );
+    }
+
+    return {
+      order,
+      ...(shipment === undefined ? {} : { shipment }),
+      ...(billingInfo === undefined ? {} : { billingInfo }),
+    };
+  }
+
+  /**
+   * Inspeção diagnóstica somente leitura (GET) de um pedido oficial do vendedor test_user esperado.
+   * Reporta status/códigos sanitizados de /orders/:id, /shipments/:id, /orders/billing-info/MLB/:id e escopos da aplicação sem vazar PII ou tokens.
+   */
+  async inspectOrderResources(id: string): Promise<MeliOrderDiagnosticInspection> {
+    if (!this.#options.expectedSellerId) {
+      throw new AdapterError('MELI_INVALID_CONFIGURATION', 'Configure o vendedor esperado para inspecionar pedidos.', 400);
+    }
+    const orderId = externalId(id);
+    if (orderId === '2000000000000001' || orderId === '2000000000000002') {
+      throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Identificador de pedido sintético de fixture não pode ser inspecionado na API oficial.', 422);
+    }
+    const identity = await this.#getSellerIdentityWithAccountStatus();
+    if (identity.id !== this.#options.expectedSellerId || !identity.isTestUser || identity.siteId !== 'MLB') {
+      throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Inspeção de pedido habilitada somente para vendedor de teste MLB esperado.', 403);
+    }
+
+    const order = await this.getOrder(orderId);
+    const orderProbe: MeliOrderEndpointProbeResult = {
+      logicalEndpoint: '/orders/:id',
+      called: true,
+      httpStatus: 200,
+      ok: true,
+      ownershipVerified: true,
+      diagnostics: null,
+    };
+
+    const shippingId = order.shipping?.id != null ? externalId(order.shipping.id) : null;
+    let shipmentProbe: MeliOrderEndpointProbeResult;
+    let decodedShipment: MeliShipment | undefined;
+    let shipmentError: AdapterErrorDiagnostics | undefined;
+    if (!shippingId) {
+      shipmentProbe = {
+        logicalEndpoint: '/shipments/:id',
+        called: false,
+        httpStatus: null,
+        ok: false,
+        skipReason: 'NO_SHIPPING_ID_IN_ORDER',
+        diagnostics: null,
+      };
+    } else {
+      try {
+        const rawShip = await this.#get(`/shipments/${shippingId}`);
+        try {
+          decodedShipment = decodeMeliShipment(rawShip);
+        } catch {
+          return invalidResponse();
+        }
+        if (externalId(decodedShipment.id) !== shippingId || externalId(decodedShipment.destination.receiver_id) !== externalId(order.buyer.id)) {
+          throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Entrega não corresponde ao pedido consultado.', 403);
+        }
+        shipmentProbe = {
+          logicalEndpoint: '/shipments/:id',
+          called: true,
+          httpStatus: 200,
+          ok: true,
+          ownershipVerified: true,
+          diagnostics: null,
+        };
+      } catch (error) {
+        if (error instanceof AdapterError && error.code === 'MELI_HTTP_ERROR' && error.status !== 401) {
+          shipmentError = error.diagnostics ?? { httpStatus: error.status, logicalEndpoint: '/shipments/:id', causes: [] };
+          shipmentProbe = {
+            logicalEndpoint: '/shipments/:id',
+            called: true,
+            httpStatus: error.status,
+            ok: false,
+            diagnostics: shipmentError,
+          };
+        } else {
+          throw error;
+        }
+      }
+    }
+
+    const billingInfoId = order.buyer.billing_info?.id != null ? externalId(order.buyer.billing_info.id) : null;
+    let billingInfoProbe: MeliOrderEndpointProbeResult;
+    let decodedBilling: MeliBillingInfo | undefined;
+    let billingInfoError: AdapterErrorDiagnostics | undefined;
+    if (!billingInfoId) {
+      billingInfoProbe = {
+        logicalEndpoint: '/orders/billing-info/MLB/:id',
+        called: false,
+        httpStatus: null,
+        ok: false,
+        skipReason: 'NO_BILLING_INFO_ID_IN_ORDER',
+        diagnostics: null,
+      };
+    } else {
+      try {
+        const rawBilling = await this.#get(`/orders/billing-info/MLB/${billingInfoId}`);
+        try {
+          decodedBilling = decodeMeliBillingInfo(rawBilling);
+        } catch {
+          return invalidResponse();
+        }
+        if (externalId(decodedBilling.buyer.cust_id) !== externalId(order.buyer.id) || externalId(decodedBilling.seller.cust_id) !== externalId(order.seller.id)) {
+          throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Faturamento não corresponde ao pedido consultado.', 403);
+        }
+        billingInfoProbe = {
+          logicalEndpoint: '/orders/billing-info/MLB/:id',
+          called: true,
+          httpStatus: 200,
+          ok: true,
+          ownershipVerified: true,
+          diagnostics: null,
+        };
+      } catch (error) {
+        if (error instanceof AdapterError && error.code === 'MELI_HTTP_ERROR' && error.status !== 401) {
+          billingInfoError = error.diagnostics ?? { httpStatus: error.status, logicalEndpoint: '/orders/billing-info/MLB/:id', causes: [] };
+          billingInfoProbe = {
+            logicalEndpoint: '/orders/billing-info/MLB/:id',
+            called: true,
+            httpStatus: error.status,
+            ok: false,
+            diagnostics: billingInfoError,
+          };
+        } else {
+          throw error;
+        }
+      }
+    }
+
+    let applicationScopes: readonly string[] | null = null;
+    try {
+      const rawGrants = await this.#get(`/users/${identity.id}/applications/${this.#options.clientId}`);
+      if (rawGrants && typeof rawGrants === 'object' && 'scopes' in rawGrants) {
+        applicationScopes = extractSafeScopeList((rawGrants as Record<string, unknown>).scopes, 40, 100);
+      }
+    } catch {
+      applicationScopes = null;
+    }
+
+    const tags = extractSafeIdentifierList(order.tags, 30, 80);
+    const staticTags = extractSafeIdentifierList(order.static_tags, 20, 80);
+    const isTestOrder =
+      tags.includes('test_order') ||
+      staticTags.includes('test_order') ||
+      order.order_items.every(line => isSafeMeliTestListingTitle(line.item.title));
+
+    const enrichmentDiagnostics: MeliOrderEnrichmentDiagnostics | undefined =
+      shipmentError || billingInfoError
+        ? {
+            ...(shipmentError ? { shipmentError } : {}),
+            ...(billingInfoError ? { billingInfoError } : {}),
+          }
+        : undefined;
+    const analysis = analyzeMeliOrderIrReadiness({
+      order,
+      shipment: decodedShipment,
+      billingInfo: decodedBilling,
+      enrichmentDiagnostics,
+    });
+
+    const readyForDirectCanonicalIr = !shipmentError && !billingInfoError && analysis.missingCanonicalFields.length === 0;
+    const summary = readyForDirectCanonicalIr
+      ? 'Pedido oficial possui permissão nos recursos referenciados e todos os campos obrigatórios para compilação direta na IR.'
+      : `Leitura GET /orders/:id concluída (200 OK, status=${order.status}); impedimentos: [${analysis.blockingReasons.join('; ')}], campos IR ausentes: [${analysis.missingCanonicalFields.join(', ')}].`;
+
+    return {
+      seller: {
+        id: identity.id,
+        siteId: identity.siteId,
+        isTestUser: identity.isTestUser,
+        matchesExpectedSeller: true,
+      },
+      orderProbe,
+      shipmentProbe,
+      billingInfoProbe,
+      applicationScopes,
+      order: {
+        id: externalId(order.id),
+        packId: order.pack_id != null ? externalId(order.pack_id) : null,
+        status: safeIdentifier(order.status, 50) ?? 'unknown',
+        dateCreated: order.date_created,
+        currencyId: order.currency_id,
+        totalAmount: Number(order.total_amount),
+        buyingMode: safeIdentifier(order.buying_mode, 50) ?? null,
+        tags,
+        staticTags,
+        isTestOrder,
+        sellerId: externalId(order.seller.id),
+        sellerMatchesExpected: externalId(order.seller.id) === this.#options.expectedSellerId,
+        buyerId: externalId(order.buyer.id),
+        hasBuyerFirstName: analysis.hasBuyerFirstName,
+        hasBuyerLastName: analysis.hasBuyerLastName,
+        hasBuyerEmail: analysis.hasBuyerEmail,
+        hasBuyerPhone: analysis.hasBuyerPhone,
+        billingInfoId,
+        hasEmbeddedDocType: analysis.hasEmbeddedDocType,
+        hasEmbeddedDocNumber: analysis.hasEmbeddedDocNumber,
+        shippingId,
+        hasEmbeddedReceiverAddress: analysis.hasEmbeddedReceiverAddress,
+        items: order.order_items.map(line => ({
+          itemId: line.item.id,
+          variationId: line.item.variation_id != null ? externalId(line.item.variation_id) : null,
+          title: line.item.title,
+          sellerSku: line.item.seller_sku ?? null,
+          quantity: line.quantity,
+          unitPrice: Number(line.unit_price),
+          currencyId: line.currency_id ?? order.currency_id,
+        })),
+      },
+      irReadiness: {
+        readyForDirectCanonicalIr,
+        missingCanonicalFields: analysis.missingCanonicalFields,
+        blockingReasons: analysis.blockingReasons,
+        summary,
+      },
+    };
   }
 
   async loadOrderNotification(raw: unknown): Promise<MeliOrderInput> {

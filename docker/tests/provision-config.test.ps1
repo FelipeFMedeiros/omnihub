@@ -137,5 +137,11 @@ Invoke-ListingActionExpectFailure 'reject-activate-without-confirm' 'activate' @
 $f17 = New-FixtureFolder 'reject-conflicting-activate-pause-confirm'
 Invoke-ListingActionExpectFailure 'reject-both-confirm-activate-and-pause' 'activate' @('-ItemId', 'MLB9998887771', '-ConfirmActivate', '-ConfirmPause') $f17
 
+$f18 = New-FixtureFolder 'reject-inspect-order-missing-id'
+Invoke-ListingActionExpectFailure 'reject-inspect-order-without-order-id' 'inspect-order' @() $f18
+
+$f19 = New-FixtureFolder 'reject-inspect-order-bad-id'
+Invoke-ListingActionExpectFailure 'reject-inspect-order-with-invalid-order-id' 'inspect-order' @('-OrderId', 'abc-not-numeric') $f19
+
 Remove-Item -LiteralPath $root -Recurse -Force
 Write-Output "$passed provisioner & image-backup configuration guard cases passed; no real containers, databases or credentials were used."

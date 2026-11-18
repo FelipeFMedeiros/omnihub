@@ -25,14 +25,18 @@ const address = Type.Object({
 
 export const MeliOrderSchema = Type.Object({
   id: ExternalIdSchema,
+  pack_id: optionalId,
+  buying_mode: nullableString,
+  tags: Type.Optional(Type.Array(Type.String())),
+  static_tags: Type.Optional(Type.Array(Type.String())),
   status: Type.String(), date_created: Type.String(), currency_id: Type.String(), total_amount: money,
   context: Type.Optional(Type.Object({ site: Type.Optional(Type.String()) }, object)),
   buyer: Type.Object({
-    id: ExternalIdSchema, first_name: nullableString, last_name: nullableString, email: nullableString, phone,
+    id: ExternalIdSchema, nickname: nullableString, first_name: nullableString, last_name: nullableString, email: nullableString, phone,
     billing_info: Type.Optional(Type.Union([Type.Object({ id: optionalId, doc_type: nullableString, doc_number: nullableString }, object), Type.Null()])),
   }, object),
   seller: Type.Object({ id: ExternalIdSchema }, object),
-  shipping: Type.Optional(Type.Union([Type.Object({ id: optionalId, receiver_address: Type.Optional(address) }, object), Type.Null()])),
+  shipping: Type.Optional(Type.Union([Type.Object({ id: optionalId, receiver_address: Type.Optional(Type.Union([address, Type.Null()])) }, object), Type.Null()])),
   order_items: Type.Array(Type.Object({
     item: Type.Object({
       id: Type.String({ pattern: '^MLB[0-9]+$' }), title: Type.String({ minLength: 1 }),
@@ -45,7 +49,7 @@ export const MeliOrderSchema = Type.Object({
 
 export const MeliShipmentSchema = Type.Object({
   id: ExternalIdSchema,
-  destination: Type.Object({ receiver_id: ExternalIdSchema, shipping_address: address, receiver_phone: nullableString }, object),
+  destination: Type.Object({ receiver_id: ExternalIdSchema, shipping_address: Type.Optional(Type.Union([address, Type.Null()])), receiver_phone: nullableString }, object),
 }, object);
 
 export const MeliBillingInfoSchema = Type.Object({
@@ -54,7 +58,7 @@ export const MeliBillingInfoSchema = Type.Object({
     cust_id: ExternalIdSchema,
     billing_info: Type.Object({
       name: nullableString, last_name: nullableString,
-      identification: Type.Optional(Type.Object({ type: Type.String(), number: Type.String() }, object)),
+      identification: Type.Optional(Type.Union([Type.Object({ type: nullableString, number: nullableString }, object), Type.Null()])),
     }, object),
   }, object),
   seller: Type.Object({ cust_id: ExternalIdSchema }, object),

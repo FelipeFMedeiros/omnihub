@@ -1,9 +1,10 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { connections, products, spokeMappings, workspaces, type Database } from '@omnihub/database';
+import { canonicalOrders, connections, pipelineJobs, products, spokeMappings, workspaces, type Database } from '@omnihub/database';
 import {
   AdapterError,
   evaluateMeliPublishReadiness,
+  extractPersistedJobDiagnostics,
   isSafeMeliTestListingTitle,
   parseImageDimensions,
   validateSpokeMapping,
@@ -12,7 +13,7 @@ import {
   type MeliTestItemAttributeInput,
   type MeliTestItemPublishInput,
 } from '@omnihub/marketplace-adapters';
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import { HubError } from '../errors';
 import { ConnectionCredentialStore } from './connection-credentials';
 
@@ -22,6 +23,7 @@ export type MeliListingOperatorAction =
   | 'inspect-category'
   | 'list-items'
   | 'inspect-item'
+  | 'inspect-order'
   | 'dry-run-publish'
   | 'validate-publish'
   | 'publish'
@@ -38,6 +40,7 @@ export interface MeliListingOperatorInput {
   readonly query?: string;
   readonly categoryId?: string;
   readonly itemId?: string;
+  readonly orderId?: string;
   readonly variationId?: string;
   readonly sku?: string;
   readonly title?: string;
@@ -217,6 +220,64 @@ export async function executeMeliListingOperatorAction(
           syncEnabled: boundMapping.syncEnabled,
         } : null,
         recommendedSyncEnabled: item.stockModel === 'unsupported_multi_origin' ? 'N' : 'Y',
+      };
+    });
+  }
+
+  if (input.action === 'inspect-order') {
+    const orderId = input.orderId?.trim() ?? '';
+    if (!orderId) throw new HubError(422, 'MELI_OP_MISSING_ARGUMENT', 'Argumento explícito obrigatório: --order-id.');
+    if (!/^[1-9][0-9]*$/.test(orderId)) {
+      throw new HubError(422, 'MELI_OP_INVALID_ARGUMENT', '--order-id deve conter identificador numérico válido.');
+    }
+    if (orderId === '2000000000000001' || orderId === '2000000000000002') {
+      throw new HubError(422, 'SYNTHETIC_ORDER_FORBIDDEN', 'Identificador sintético de fixture não pode ser inspecionado na API oficial.');
+    }
+    const [existingOrders, recentJobs] = await Promise.all([
+      db.select({ id: canonicalOrders.id, status: canonicalOrders.status, createdAt: canonicalOrders.createdAt })
+        .from(canonicalOrders)
+        .where(and(
+          eq(canonicalOrders.workspaceId, input.workspaceId),
+          eq(canonicalOrders.connectionId, input.connectionId),
+          eq(canonicalOrders.externalOrderId, orderId),
+        )),
+      db.select({
+        id: pipelineJobs.id,
+        state: pipelineJobs.state,
+        outcome: pipelineJobs.outcome,
+        errorCode: pipelineJobs.errorCode,
+        receiptCount: pipelineJobs.receiptCount,
+        rawSnapshot: pipelineJobs.rawSnapshot,
+        createdAt: pipelineJobs.createdAt,
+        finishedAt: pipelineJobs.finishedAt,
+      })
+        .from(pipelineJobs)
+        .where(and(
+          eq(pipelineJobs.workspaceId, input.workspaceId),
+          eq(pipelineJobs.connectionId, input.connectionId),
+          eq(pipelineJobs.externalOrderId, orderId),
+        ))
+        .orderBy(desc(pipelineJobs.createdAt), desc(pipelineJobs.id))
+        .limit(20),
+    ]);
+
+    return store.use(context, input.connectionId, async (meli) => {
+      const orderInspection = await meli.inspectOrderResources(orderId);
+      return {
+        checkedAt: new Date().toISOString(),
+        custodyMode: 'hub_connection_credential_store_lease',
+        orderInspection,
+        hubOrders: existingOrders.map(o => ({ id: o.id, status: o.status, createdAt: o.createdAt.toISOString() })),
+        hubJobs: recentJobs.map(j => ({
+          id: j.id,
+          state: j.state,
+          outcome: j.outcome,
+          errorCode: j.errorCode,
+          diagnostics: extractPersistedJobDiagnostics(j.rawSnapshot),
+          receiptCount: j.receiptCount,
+          createdAt: j.createdAt.toISOString(),
+          finishedAt: j.finishedAt?.toISOString() ?? null,
+        })),
       };
     });
   }
@@ -558,6 +619,6 @@ export async function executeMeliListingOperatorAction(
   throw new HubError(
     422,
     'MELI_OP_UNKNOWN_ACTION',
-    'Ações: inspect-seller, predict-category, inspect-category, list-items, inspect-item, dry-run-publish, validate-publish, publish, bind-item, activate, pause.',
+    'Ações: inspect-seller, predict-category, inspect-category, list-items, inspect-item, inspect-order, dry-run-publish, validate-publish, publish, bind-item, activate, pause.',
   );
 }

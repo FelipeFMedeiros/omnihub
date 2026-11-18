@@ -22,9 +22,27 @@ export interface Mapping {
   externalItemId: string; externalVariantId: string; externalSku: string | null; syncEnabled: string;
   lastSyncedAt: string | null; lastSyncError: string | null; lastSyncQuantity: number | null; sku: string; implementation: string;
 }
+export interface JobDiagnosticCause {
+  department?: string;
+  causeId?: number;
+  type: 'error' | 'warning' | 'unknown';
+  code: string;
+  references: string[];
+  message?: string;
+}
+export interface JobDiagnostics {
+  httpStatus: number;
+  logicalEndpoint?: string;
+  externalError?: string;
+  externalCode?: string;
+  blockedBy?: string;
+  externalMessage?: string;
+  causes: JobDiagnosticCause[];
+}
 export interface Processing {
   id: string; connectionId: string; orderId: string | null; source: string; transportMode: Mode;
   externalOrderId: string; state: string; outcome: string | null; errorCode: string | null;
+  diagnostics?: JobDiagnostics | null;
   receiptCount: number; createdAt: string; finishedAt: string | null;
 }
 export interface Transformation { id: string; label: string; description: string; paths: { raw: string[]; canonical: string[]; erp: string[] } }

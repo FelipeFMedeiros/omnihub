@@ -73,6 +73,7 @@ try {
     ...(flag('--query') ? { query: flag('--query')! } : {}),
     ...(flag('--category') ? { categoryId: flag('--category')! } : {}),
     ...(flag('--item-id') ? { itemId: flag('--item-id')! } : {}),
+    ...(flag('--order-id') ? { orderId: flag('--order-id')! } : {}),
     ...(flag('--variation-id') ? { variationId: flag('--variation-id')! } : {}),
     ...(flag('--sku') ? { sku: flag('--sku')! } : {}),
     ...(flag('--title') ? { title: flag('--title')! } : {}),
