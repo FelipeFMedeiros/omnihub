@@ -17,6 +17,7 @@ export class ErpDispatchService {
     const destination = await requireDestination(this.db, this.context, this.context.erpDestinationId);
     if (destination.configKey !== this.options.configKey || destination.endpointOrigin !== approvedErpOrigin(this.options.url)) throw new HubError(409, 'ERP_DESTINATION_CONFIG_MISMATCH', 'Transporte não corresponde ao destino fixado.');
     const claimed = await inTransaction(this.db, async tx => {
+      await requireDestination(tx, this.context, this.context.erpDestinationId);
       const [order] = await tx.select().from(canonicalOrders).where(and(eq(canonicalOrders.workspaceId, this.context.workspaceId), eq(canonicalOrders.id, orderId))).for('update');
       if (!order || !['PAID', 'INVOICED'].includes(order.status)) throw new HubError(409, 'ERP_ORDER_STATE_CONFLICT', 'Pedido indisponível para despacho.');
       const [record] = await tx.update(erpDispatches).set({ state: 'PROCESSING', leaseUntil: new Date(Date.now() + 120000) })
@@ -33,6 +34,7 @@ export class ErpDispatchService {
       if (ordinal > 1) await (this.options.sleep ?? Bun.sleep)(300 * 2 ** (ordinal - 2) + Math.floor((this.options.random ?? Math.random)() * 100));
       // O orçamento é reservado e auditado ANTES do HTTP; reinício não reinicia contagem.
       const attempt = await inTransaction(this.db, async tx => {
+        await requireDestination(tx, this.context, this.context.erpDestinationId);
         const [updated] = await tx.update(erpDispatches).set({ attempts: ordinal, leaseUntil: new Date(Date.now() + 120000) })
           .where(and(this.scope(), eq(erpDispatches.orderId, orderId), eq(erpDispatches.state, 'PROCESSING'), eq(erpDispatches.attempts, ordinal - 1))).returning();
         if (!updated) throw new HubError(409, 'ERP_DISPATCH_CONFLICT', 'Despacho concorrente.');
@@ -72,6 +74,7 @@ export class ErpDispatchService {
   async finalize(orderId: string) {
     await requireDestination(this.db, this.context, this.context.erpDestinationId);
     await inTransaction(this.db, async tx => {
+      await requireDestination(tx, this.context, this.context.erpDestinationId);
       const [order] = await tx.select().from(canonicalOrders).where(and(eq(canonicalOrders.workspaceId, this.context.workspaceId), eq(canonicalOrders.id, orderId))).for('update');
       const [receipt] = await tx.select().from(erpDispatches).where(and(this.scope(), eq(erpDispatches.orderId, orderId)));
       if (!order || !receipt?.protocol) throw new HubError(409, 'ERP_CONFIRMATION_MISSING', 'Confirmação ERP ausente.');

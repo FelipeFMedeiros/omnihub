@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Type } from '@sinclair/typebox';
 import { isCanonicalOrder, type CanonicalOrder } from '@omnihub/canonical-ir';
 import { AdapterError } from '../errors';
@@ -17,7 +18,27 @@ export function decodeLegacyErpOrder(value: unknown): LegacyErpOrderPayload {
   const cents = (n: number) => Math.round(n * 100);
   const total = order.itens_pedido.reduce((sum, line) => sum + cents(line.preco_unitario) * line.quantidade, 0);
   if (!Number.isSafeInteger(total) || total !== cents(order.valor_total)) throw new AdapterError('IR_SEMANTIC_VALIDATION_ERROR', 'Total legado incompatível com os itens.');
-  return order;
+  // Ordem canônica determinística de chaves (independente de PostgreSQL jsonb vs Elysia),
+  // preservando semântica e ordem exata dos elementos de itens_pedido.
+  return {
+    codigo_pedido: order.codigo_pedido,
+    origem_canal: order.origem_canal,
+    documento_cliente: order.documento_cliente,
+    cep_entrega: order.cep_entrega,
+    uf_entrega: order.uf_entrega,
+    valor_total: order.valor_total,
+    itens_pedido: order.itens_pedido.map(line => ({
+      codigo_sku: line.codigo_sku,
+      quantidade: line.quantidade,
+      preco_unitario: line.preco_unitario,
+    })),
+  };
+}
+export function serializeCanonicalLegacyErpOrder(value: unknown): string {
+  return JSON.stringify(decodeLegacyErpOrder(value));
+}
+export function hashLegacyErpOrder(value: unknown): string {
+  return createHash('sha256').update(serializeCanonicalLegacyErpOrder(value)).digest('hex');
 }
 export function emitCanonicalOrderToLegacyErp(order: CanonicalOrder, externalIdempotencyKey?: string): LegacyErpOrderPayload {
   if (!isCanonicalOrder(order)) throw new AdapterError('IR_SEMANTIC_VALIDATION_ERROR', 'IR inválida para emissão.');

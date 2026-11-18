@@ -98,6 +98,9 @@ de catálogo ou publicação multicanal.
 O preparo recomendado é: catálogo inicial + Mock ERP dedicado + roteiro repetível
 do primeiro pedido oficial. A conexão sozinha já pode ser verificada em Conexões;
 o botão de simulação pertence exclusivamente a lojas `LOCAL_FIXTURE` preparadas.
+Comandos executáveis do provisionador idempotente, operação/reconciliação do Mock
+ERP dedicado e publicação/inspeção custodiada do anúncio de teste estão em
+[guia operacional da TASK-018](task-018.md).
 
 Para o TCC, guardar revisão da fonte, ambiente, modo, datas, identificadores
 sanitizados, notificação, IR, saída ERP, ledger e resultado/limites. Distinguir

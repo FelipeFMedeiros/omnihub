@@ -1,0 +1,3 @@
+ALTER TABLE "erp_destinations" ADD COLUMN "reconcile_lease_token" uuid;--> statement-breakpoint
+ALTER TABLE "erp_destinations" ADD COLUMN "reconcile_lease_until" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "erp_destinations" ADD CONSTRAINT "erp_destinations_reconcile_lease_pair" CHECK (("erp_destinations"."reconcile_lease_token" IS NULL) = ("erp_destinations"."reconcile_lease_until" IS NULL));

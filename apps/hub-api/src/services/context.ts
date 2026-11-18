@@ -1,5 +1,5 @@
 import { connections, erpDestinations, workspaces, type Channel, type Database, type TransportMode } from '@omnihub/database';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { HubError } from '../errors';
 import type { Transaction } from './transaction';
 
@@ -34,7 +34,20 @@ export async function requireWorker(db: Database | Transaction, context: WorkerC
 }
 export async function requireDestination(db: Database | Transaction, context: WorkspaceContext, id: string) {
   await requireWorkspace(db, context);
-  const [destination] = await db.select().from(erpDestinations).where(and(eq(erpDestinations.workspaceId, context.workspaceId), eq(erpDestinations.id, id), eq(erpDestinations.state, 'ACTIVE'))).for('share');
-  if (!destination) throw new HubError(404, 'ERP_DESTINATION_NOT_FOUND', 'Destino ERP indisponível neste negócio.');
-  return destination;
+  const [row] = await db.select({
+    destination: erpDestinations,
+    reconciling: sql<boolean>`${erpDestinations.reconcileLeaseUntil} IS NOT NULL AND ${erpDestinations.reconcileLeaseUntil} > now()`,
+  }).from(erpDestinations).where(and(eq(erpDestinations.workspaceId, context.workspaceId), eq(erpDestinations.id, id), eq(erpDestinations.state, 'ACTIVE'))).for('share');
+  if (!row) throw new HubError(404, 'ERP_DESTINATION_NOT_FOUND', 'Destino ERP indisponível neste negócio.');
+  if (row.reconciling) throw new HubError(409, 'ERP_WORK_IN_PROGRESS', 'Destino ERP em reconciliação ativa; aguarde a conclusão.');
+  return row.destination;
+}
+export async function assertWorkspaceNotReconciling(db: Database | Transaction, context: WorkspaceContext) {
+  const rows = await db.select({
+    id: erpDestinations.id,
+    reconciling: sql<boolean>`${erpDestinations.reconcileLeaseUntil} IS NOT NULL AND ${erpDestinations.reconcileLeaseUntil} > now()`,
+  }).from(erpDestinations).where(and(eq(erpDestinations.workspaceId, context.workspaceId), eq(erpDestinations.state, 'ACTIVE'))).for('share');
+  if (rows.some(row => row.reconciling)) {
+    throw new HubError(409, 'ERP_WORK_IN_PROGRESS', 'Destino ERP em reconciliação ativa; aguarde a conclusão.');
+  }
 }

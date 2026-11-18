@@ -1,4 +1,4 @@
-import { requireDestination, requireWorkspace, type WorkspaceContext } from './context';
+import { assertWorkspaceNotReconciling, requireDestination, requireWorkspace, type WorkspaceContext } from './context';
 import type { CanonicalProduct, CanonicalStockMovement } from '@omnihub/canonical-ir';
 import { canonicalOrders, inventoryLedger, products, type Database } from '@omnihub/database';
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
@@ -38,6 +38,7 @@ export class InventoryService {
     tx: Transaction, requests: readonly StockRequest[], orderId: string, enforceSafetyStock = true,
   ): Promise<StockReservation[]> {
     await requireWorkspace(tx, this.context);
+    await assertWorkspaceNotReconciling(tx, this.context);
     const grouped = new Map<string, number>();
     if (requests.length === 0) throw new HubError(422, 'INVALID_STOCK_QUANTITY', 'Informe ao menos um produto.');
     for (const request of requests) {
@@ -98,7 +99,7 @@ export class InventoryService {
     }
     try {
       return await inTransaction(this.db, async (tx) => {
-        await requireWorkspace(tx, this.context);
+        await requireDestination(tx, this.context, this.context.erpDestinationId!);
         const [product] = await tx.select().from(products).where(and(eq(products.workspaceId, this.context.workspaceId), eq(products.id, productId))).for('update');
         if (!product) throw new HubError(404, 'CANONICAL_PRODUCT_NOT_FOUND', 'Produto canônico não encontrado.');
         const [previous] = await tx.select().from(inventoryLedger).where(and(eq(inventoryLedger.workspaceId, this.context.workspaceId), eq(inventoryLedger.id, movementId)));
