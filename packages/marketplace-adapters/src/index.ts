@@ -3,6 +3,7 @@ export * from './errors';
 export * from './mercadolivre/schemas';
 export * from './mercadolivre/parser';
 export * from './mercadolivre/oauth';
+export * from './mercadolivre/catalog';
 export * from './mercadolivre/client';
 export * from './gateway';
 export * from './mercadolivre/emitter';

@@ -23,10 +23,13 @@ do menu, e o tema fica dentro do drawer. A altura de viewport e a rolagem do
 conteúdo continuam configuradas pelo dashboard. `AppHeader` isolado preserva
 seu seletor padrão e aceita `className` opcional.
 
+`Dialog` e `Drawer` aceitam `size="md" | "lg" | "xl"` (padrão `md`), para
+formulários e assistentes de importação mais largos sem perder os limites do viewport.
+
 `AppShell.sidebarFooter?: ReactNode` leva o mesmo conteúdo ao rodapé lateral
 e ao menu móvel, sem dependências de conta/HTTP. Exemplo interativo:
 `navegacao--rodape`. `Dialog`/`Drawer` aceitam `onCloseAutoFocus` para aberturas
-controladas sem Trigger e `dismissDisabled` para envio pendente; o chamador
+  controladas sem Trigger e `dismissDisabled` para envio pendente; o chamador
 também deve impedir fechamento por `onOpenChange` enquanto necessário.
 `EmptyState`/`ErrorState.headingLevel?: 1|2|3` adapta a hierarquia ao contexto;
 o padrão 3 é compatível com consumidores existentes. Movimento reduzido cobre

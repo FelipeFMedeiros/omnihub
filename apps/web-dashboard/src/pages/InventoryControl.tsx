@@ -1,12 +1,37 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Alert, Button, Card, Checkbox, DataTable, EmptyState, Field, Input, Select } from '@omnihub/ui';
-import { Archive, ArrowUpDown, Pencil, Plus, RotateCcw, Search } from 'lucide-react';
+import { Alert, Button, Card, Checkbox, DataTable, EmptyState, Field, Input, Select, Tabs } from '@omnihub/ui';
+import {
+  Archive,
+  ArrowUpDown,
+  Boxes,
+  CheckCircle2,
+  Clock,
+  Coins,
+  Download,
+  Eye,
+  EyeOff,
+  History,
+  Link2,
+  Lock,
+  Package,
+  PackageOpen,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Search,
+  Shield,
+  ShieldCheck,
+  Star,
+  Tag,
+  X,
+} from 'lucide-react';
 import { api } from '../api/client';
 import { useQuery } from '../api/useQuery';
 import type { Connection, Mapping, Movement, Page, Product, ProductStatus, WorkspaceCatalogSettings } from '../api/contracts';
 import { Badge, currency, dateTime, label, modeLabel, MutationDialog, number, Pager, PageTitle, QueryState, Refresh, type Mutation } from '../components/shared';
 import { ProductFormDialog } from '../components/ProductFormDialog';
+import { CatalogImportPanel } from '../components/CatalogImportPanel';
 
 export function pageOffset(value: string | null) {
   const n = Number(value);
@@ -29,6 +54,15 @@ function isProductRecord(value: unknown): value is Product {
   return Boolean(value && typeof value === 'object' && 'sku' in value && 'id' in value);
 }
 
+function formatDistinctVariation(p: Pick<Product, 'title' | 'variantGroup' | 'variantLabel'>): string | null {
+  const cleanTitle = p.title.trim().toLowerCase();
+  const group = p.variantGroup?.trim() ?? '';
+  const variant = p.variantLabel?.trim() ?? '';
+  const distinctGroup = group && group.toLowerCase() !== cleanTitle ? group : '';
+  const parts = [distinctGroup, variant].filter(Boolean);
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
 export function InventoryControl() {
   const [params, setParams] = useSearchParams();
   const offset = pageOffset(params.get('offset'));
@@ -37,25 +71,67 @@ export function InventoryControl() {
   const qParam = params.get('q') ?? '';
   const statusParam = params.get('status') ?? 'ALL';
   const validStatus = ['ALL', 'ACTIVE', 'DRAFT', 'ARCHIVED'].includes(statusParam) ? statusParam : 'ALL';
+  const tabParam = params.get('tab') === 'mappings' ? 'mappings' : 'catalog';
 
   const [searchInput, setSearchInput] = useState(qParam);
   useEffect(() => { setSearchInput(qParam); }, [qParam]);
 
   const inventoryUrl = `/api/v1/inventory?limit=10&offset=${offset}${qParam ? `&q=${encodeURIComponent(qParam)}` : ''}${validStatus !== 'ALL' ? `&status=${validStatus}` : ''}`;
-  const inventory = useQuery<Page<Product>>(inventoryUrl);
-  const detailQuery = useQuery<Product>(sku ? `/api/v1/inventory/by-sku/${encodeURIComponent(sku)}` : null);
-  const mappings = useQuery<Page<Mapping>>(`/api/v1/dashboard/mappings?limit=10&offset=${mapOffset}`);
-  const connections = useQuery<{ data: Connection[] }>('/api/v1/connections');
-  const settingsQuery = useQuery<WorkspaceCatalogSettings>('/api/v1/workspace/catalog-settings');
+  const inventory = useQuery<Page<Product>>(inventoryUrl, 30000);
+  const detailQuery = useQuery<Product>(sku ? `/api/v1/inventory/by-sku/${encodeURIComponent(sku)}` : null, 30000);
+  const mappings = useQuery<Page<Mapping>>(`/api/v1/dashboard/mappings?limit=10&offset=${mapOffset}`, 30000);
+  const connections = useQuery<{ data: Connection[] }>('/api/v1/connections', 30000);
+  const settingsQuery = useQuery<WorkspaceCatalogSettings>('/api/v1/workspace/catalog-settings', 30000);
 
   const [mutation, setMutation] = useState<Mutation | null>(null);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<Product | null>(null);
+  const importSourceParam = params.get('importSource');
+  const [importing, setImporting] = useState(Boolean(importSourceParam));
+  const detailRef = useRef<HTMLElement | null>(null);
+  const previousSkuRef = useRef<string | null>(sku);
+
+  useEffect(() => {
+    if (importSourceParam) setImporting(true);
+  }, [importSourceParam]);
+
+  useEffect(() => {
+    if (sku && sku !== previousSkuRef.current) {
+      const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      requestAnimationFrame(() => {
+        detailRef.current?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
+      });
+    }
+    previousSkuRef.current = sku;
+  }, [sku]);
+
+  const closeDetail = () => setParams(previous => {
+    const p = new URLSearchParams(previous);
+    p.delete('sku');
+    p.delete('ledgerOffset');
+    return p;
+  });
+
+  const toggleProductDetail = (targetSku: string) => {
+    if (sku === targetSku) closeDetail();
+    else change('sku', targetSku);
+  };
 
   const settings = isCatalogSettings(settingsQuery.data) ? settingsQuery.data : null;
-  const pageMatch = inventory.data?.data.find(p => p.sku === sku);
+  const pageProducts = inventory.data?.data ?? [];
+  const pageMatch = pageProducts.find(p => p.sku === sku);
   const selected = isProductRecord(detailQuery.data) ? detailQuery.data : pageMatch;
   const hasFilters = Boolean(qParam.trim()) || validStatus !== 'ALL';
+  const mappingsList = mappings.data?.data ?? [];
+
+  const totals = pageProducts.reduce(
+    (acc, item) => ({
+      physical: acc.physical + item.currentStock,
+      reserved: acc.reserved + item.reservedStock,
+      available: acc.available + item.availableStock,
+    }),
+    { physical: 0, reserved: 0, available: 0 },
+  );
 
   const change = (key: string, value: string) => setParams(previous => {
     const next = new URLSearchParams(previous);
@@ -247,53 +323,20 @@ export function InventoryControl() {
   };
 
   const erpManagedPhysical = settings?.stockAuthority === 'ERP';
+  const selectedVariation = selected ? formatDistinctVariation(selected) : null;
+  const activeMlShops = (connections.data?.data ?? []).filter(
+    c => c.platform === 'MERCADO_LIVRE' && c.state === 'ACTIVE' && c.status === 'CONNECTED',
+  );
+  const selectedMappings = selected ? mappingsList.filter(m => m.productId === selected.id) : [];
+  const hasUnlinkedActiveShop = activeMlShops.some(
+    shop => !selectedMappings.some(m => m.connectionId === shop.id),
+  );
+  const canLinkAnotherListing = Boolean(
+    selected && (selected.mappingsCount === 0 || hasUnlinkedActiveShop),
+  );
 
-  return (
-    <div className="stack page">
-      <PageTitle
-        eyebrow="Catálogo central"
-        title="Estoque canônico"
-        description="Cadastre produtos, acompanhe saldos e gerencie vínculos rastreáveis por canal."
-      >
-        <div className="actions">
-          <Button onClick={() => setCreating(true)}>
-            <Plus size={18} aria-hidden="true" />Novo produto
-          </Button>
-          <Refresh query={inventory} />
-        </div>
-      </PageTitle>
-
-      {settings?.primarySelectionPending && (
-        <Alert title="Nova conexão principal necessária" tone="warning">
-          {label(settings.primaryPendingReason)} Nenhuma outra fonte foi selecionada automaticamente.{' '}
-          <Link to="/connections">Escolher em Conexões</Link>
-        </Alert>
-      )}
-
-      <div className="policy-strip" role="region" aria-label="Política de catálogo e estoque">
-        <div>
-          <span className="oh-overline">Referência principal de entrada</span>
-          <p>
-            <strong>
-              {settings?.primarySource
-                ? `${settings.primarySource.name} (${label(settings.primarySource.kind)})`
-                : 'Não definida'}
-            </strong>
-          </p>
-          <p className="oh-hint">
-            Pré-seleciona a origem de importações futuras sem alterar o estoque físico.{' '}
-            <Link to="/connections">Configurar em Conexões</Link>
-          </p>
-        </div>
-        <div>
-          <span className="oh-overline">Origem do estoque físico</span>
-          <p><strong>{label(settings?.stockAuthority ?? 'HUB')}</strong></p>
-          <p className="oh-hint">
-            Disponível é sempre calculado pelo Hub considerando físico, reservas e margem de segurança.
-          </p>
-        </div>
-      </div>
-
+  const catalogTabContent = (
+    <div className="stack">
       <form
         className="catalog-toolbar"
         role="search"
@@ -341,7 +384,7 @@ export function InventoryControl() {
       </form>
 
       <QueryState query={inventory}>
-        {inventory.data?.data.length === 0 ? (
+        {pageProducts.length === 0 ? (
           hasFilters ? (
             <EmptyState
               headingLevel={2}
@@ -357,11 +400,16 @@ export function InventoryControl() {
             <EmptyState
               headingLevel={2}
               title="Ainda não há registros"
-              description="Cadastre seu primeiro produto diretamente no Hub ou conecte uma loja. Conectar uma loja não importa produtos nem estoque."
+              description="Cadastre seu primeiro produto diretamente no Hub ou importe de uma loja ou Mock ERP conectado."
               action={
-                <Button onClick={() => setCreating(true)}>
-                  <Plus size={16} aria-hidden="true" />Cadastrar primeiro produto
-                </Button>
+                <div className="actions">
+                  <Button variant="secondary" onClick={() => setImporting(true)}>
+                    <Download size={16} aria-hidden="true" />Importar catálogo
+                  </Button>
+                  <Button onClick={() => setCreating(true)}>
+                    <Plus size={16} aria-hidden="true" />Cadastrar primeiro produto
+                  </Button>
+                </div>
               }
             />
           )
@@ -369,29 +417,32 @@ export function InventoryControl() {
           <>
             <div className="stock-table">
               <DataTable
-                data={inventory.data?.data ?? []}
+                data={pageProducts}
                 getRowKey={p => p.id}
                 caption="Estoque canônico · valores em unidades"
                 columns={[
                   {
                     key: 'product',
                     label: 'Produto / SKU',
-                    render: p => (
-                      <div className="product-cell">
-                        <div className="product-header-badges">
-                          <strong>{p.title}</strong>
-                          <Badge value={p.status} tone={productStatusTone(p.status ?? 'ACTIVE')}>
-                            {productStatusLabel(p.status ?? 'ACTIVE')}
-                          </Badge>
+                    render: p => {
+                      const variation = formatDistinctVariation(p);
+                      const isCurrent = sku === p.sku;
+                      return (
+                        <div className="product-cell">
+                          <div className="product-header-badges">
+                            <strong>{p.title}</strong>
+                            <Badge value={p.status} tone={productStatusTone(p.status ?? 'ACTIVE')}>
+                              {productStatusLabel(p.status ?? 'ACTIVE')}
+                            </Badge>
+                            {isCurrent && (
+                              <Badge value="SELECTED" tone="neutral">Selecionado</Badge>
+                            )}
+                          </div>
+                          <p className="muted mono">{p.sku}</p>
+                          {variation && <p className="oh-hint">{variation}</p>}
                         </div>
-                        <p className="muted mono">{p.sku}</p>
-                        {(p.variantGroup || p.variantLabel) && (
-                          <p className="oh-hint">
-                            {[p.variantGroup, p.variantLabel].filter(Boolean).join(' · ')}
-                          </p>
-                        )}
-                      </div>
-                    ),
+                      );
+                    },
                   },
                   { key: 'price', label: 'Preço base', align: 'right', render: p => currency(p.basePriceCents) },
                   { key: 'current', label: 'Físico', align: 'right', render: p => p.currentStock },
@@ -401,41 +452,59 @@ export function InventoryControl() {
                   {
                     key: 'detail',
                     label: 'Detalhes',
-                    render: p => (
-                      <Button variant="secondary" size="sm" onClick={() => change('sku', p.sku)} aria-label={`Ver produto ${p.sku}`}>
-                        Ver produto
-                      </Button>
-                    ),
+                    render: p => {
+                      const isCurrent = sku === p.sku;
+                      return (
+                        <Button
+                          variant={isCurrent ? 'primary' : 'secondary'}
+                          size="sm"
+                          onClick={() => toggleProductDetail(p.sku)}
+                          aria-label={isCurrent ? `Ocultar visualização de ${p.sku}` : `Ver produto ${p.sku}`}
+                          aria-expanded={isCurrent}
+                        >
+                          {isCurrent ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+                          {isCurrent ? 'Ocultar visualização' : 'Ver produto'}
+                        </Button>
+                      );
+                    },
                   },
                 ]}
               />
             </div>
 
             <div className="stock-mobile">
-              {inventory.data?.data.map(p => (
-                <Card key={p.id} title={p.title} description={p.sku}>
-                  <div className="stack">
-                    <div className="actions">
-                      <Badge value={p.status} tone={productStatusTone(p.status ?? 'ACTIVE')}>
-                        {productStatusLabel(p.status ?? 'ACTIVE')}
-                      </Badge>
-                      <span className="muted">{currency(p.basePriceCents)}</span>
+              {pageProducts.map(p => {
+                const variation = formatDistinctVariation(p);
+                const isCurrent = sku === p.sku;
+                return (
+                  <Card key={p.id} title={p.title} description={p.sku}>
+                    <div className="stack">
+                      <div className="actions">
+                        <Badge value={p.status} tone={productStatusTone(p.status ?? 'ACTIVE')}>
+                          {productStatusLabel(p.status ?? 'ACTIVE')}
+                        </Badge>
+                        <span className="muted">{currency(p.basePriceCents)}</span>
+                      </div>
+                      {variation && <p className="oh-hint">{variation}</p>}
+                      <dl className="facts">
+                        <dt>Disponível</dt><dd><strong>{p.availableStock} un.</strong></dd>
+                        <dt>Físico</dt><dd>{p.currentStock}</dd>
+                        <dt>Reservado</dt><dd>{p.reservedStock}</dd>
+                        <dt>Segurança</dt><dd>{p.safetyStock}</dd>
+                      </dl>
+                      <Button
+                        variant={isCurrent ? 'primary' : 'secondary'}
+                        onClick={() => toggleProductDetail(p.sku)}
+                        aria-label={isCurrent ? `Ocultar visualização de ${p.sku}` : `Ver produto ${p.sku}`}
+                        aria-expanded={isCurrent}
+                      >
+                        {isCurrent ? <EyeOff size={15} aria-hidden="true" /> : <Eye size={15} aria-hidden="true" />}
+                        {isCurrent ? 'Ocultar visualização' : 'Ver produto'}
+                      </Button>
                     </div>
-                    {(p.variantGroup || p.variantLabel) && (
-                      <p className="oh-hint">{[p.variantGroup, p.variantLabel].filter(Boolean).join(' · ')}</p>
-                    )}
-                    <dl className="facts">
-                      <dt>Disponível</dt><dd><strong>{p.availableStock} un.</strong></dd>
-                      <dt>Físico</dt><dd>{p.currentStock}</dd>
-                      <dt>Reservado</dt><dd>{p.reservedStock}</dd>
-                      <dt>Segurança</dt><dd>{p.safetyStock}</dd>
-                    </dl>
-                    <Button variant="secondary" onClick={() => change('sku', p.sku)} aria-label={`Ver produto ${p.sku}`}>
-                      Ver produto
-                    </Button>
-                  </div>
-                </Card>
-              ))}
+                  </Card>
+                );
+              })}
             </div>
           </>
         )}
@@ -444,7 +513,7 @@ export function InventoryControl() {
       <Pager
         context="produtos"
         offset={offset}
-        length={inventory.data?.data.length ?? 0}
+        length={pageProducts.length}
         busy={inventory.busy}
         onChange={value => {
           setParams(previous => {
@@ -458,26 +527,33 @@ export function InventoryControl() {
       />
 
       {sku && (
-        <section className="stack detail" aria-label={`Detalhes de ${sku}`}>
-          <Card
-            title={selected?.title ?? sku}
-            description={`SKU ${sku}${selected?.revision ? ` · Revisão ${selected.revision}` : ''}`}
-            action={
-              <Button
-                variant="ghost"
-                onClick={() => setParams(previous => {
-                  const p = new URLSearchParams(previous);
-                  p.delete('sku');
-                  p.delete('ledgerOffset');
-                  return p;
-                })}
-              >
-                Fechar detalhes
-              </Button>
-            }
-          >
+        <section ref={detailRef} className="product-detail-workspace stack" aria-label={`Detalhes de ${sku}`}>
+          <header className="product-detail-header">
+            <div className="product-detail-heading">
+              <div className="workspace-badge-icon" aria-hidden="true">
+                <PackageOpen size={20} />
+              </div>
+              <div>
+                <span className="oh-overline">Detalhes do produto selecionado</span>
+                <h2>{selected?.title ?? sku}</h2>
+                <p className="oh-hint">
+                  SKU <code>{sku}</code>
+                  {selected?.revision ? ` · Revisão ${selected.revision}` : ''}
+                </p>
+              </div>
+            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={closeDetail}
+            >
+              <X size={16} aria-hidden="true" />Fechar detalhes
+            </Button>
+          </header>
+
+          <div className="product-detail-body stack">
             {selected ? (
-              <div className="stack">
+              <>
                 <div className="product-meta">
                   {selected.imageUrl && (
                     <img
@@ -487,24 +563,27 @@ export function InventoryControl() {
                       referrerPolicy="no-referrer"
                     />
                   )}
-                  <div className="stack">
+                  <div className="stack-tight product-meta-copy">
                     <div className="actions">
                       <Badge value={selected.status} tone={productStatusTone(selected.status ?? 'ACTIVE')}>
-                        {productStatusLabel(selected.status ?? 'ACTIVE')}
+                        No Hub: {productStatusLabel(selected.status ?? 'ACTIVE')}
                       </Badge>
                       {selected.provenance && (
                         <span className="environment">
-                          Origem: {label(selected.provenance.source)}
+                          <Tag size={12} aria-hidden="true" /> Origem: {label(selected.provenance.source)}
                           {selected.provenance.externalRef ? ` (${selected.provenance.externalRef})` : ''}
                         </span>
                       )}
                     </div>
-                    {(selected.variantGroup || selected.variantLabel) && (
+                    {selectedVariation && (
+                      <p className="oh-hint">Variação: {selectedVariation}</p>
+                    )}
+                    {selected.description && <p className="product-description">{selected.description}</p>}
+                    {selected.mappingsCount > 0 && (
                       <p className="oh-hint">
-                        Variação: {[selected.variantGroup, selected.variantLabel].filter(Boolean).join(' · ')}
+                        A situação acima refere-se ao catálogo no Hub; o status de moderação ou pausa no marketplace é consultado em <strong>Importar catálogo</strong> (edição e reativação remota entram na TASK-021).
                       </p>
                     )}
-                    {selected.description && <p>{selected.description}</p>}
                   </div>
                 </div>
 
@@ -517,20 +596,34 @@ export function InventoryControl() {
                   </Alert>
                 )}
 
-                <dl className="facts">
-                  <dt>Físico</dt><dd>{selected.currentStock} un.</dd>
-                  <dt>Reservado (controlado por pedidos)</dt><dd>{selected.reservedStock} un.</dd>
-                  <dt>Segurança</dt><dd>{selected.safetyStock} un.</dd>
-                  <dt>Disponível</dt><dd><strong>{selected.availableStock} un.</strong></dd>
-                  <dt>Preço base</dt><dd>{currency(selected.basePriceCents)}</dd>
-                  <dt>Vínculos de canais</dt><dd>{selected.mappingsCount ?? 0} ({selected.activeSyncMappingsCount ?? 0} com sincronização ativa)</dd>
-                  <dt>Atualizado no servidor</dt><dd>{dateTime(selected.updatedAt)}</dd>
+                <div className="detail-kpi-grid" role="group" aria-label="Saldos do produto">
+                  <div className="detail-kpi-tile">
+                    <span className="detail-kpi-label"><Boxes size={14} aria-hidden="true" />Físico</span>
+                    <strong className="detail-kpi-value">{selected.currentStock} un.</strong>
+                  </div>
+                  <div className="detail-kpi-tile">
+                    <span className="detail-kpi-label"><Lock size={14} aria-hidden="true" />Reservado</span>
+                    <strong className="detail-kpi-value">{selected.reservedStock} un.</strong>
+                    <span className="oh-hint">Controlado por pedidos</span>
+                  </div>
+                  <div className="detail-kpi-tile">
+                    <span className="detail-kpi-label"><Shield size={14} aria-hidden="true" />Segurança</span>
+                    <strong className="detail-kpi-value">{selected.safetyStock} un.</strong>
+                  </div>
+                  <div className="detail-kpi-tile detail-kpi-tile--highlight">
+                    <span className="detail-kpi-label"><CheckCircle2 size={14} aria-hidden="true" />Disponível</span>
+                    <strong className="detail-kpi-value">{selected.availableStock} un.</strong>
+                  </div>
+                </div>
+
+                <div className="detail-meta-pills">
+                  <span><Coins size={14} aria-hidden="true" /> Preço base: <strong>{currency(selected.basePriceCents)}</strong></span>
+                  <span><Link2 size={14} aria-hidden="true" /> Vínculos: <strong>{selected.mappingsCount ?? 0}</strong> ({selected.activeSyncMappingsCount ?? 0} com sync ativa)</span>
+                  <span><Clock size={14} aria-hidden="true" /> Atualizado: <strong>{dateTime(selected.updatedAt)}</strong></span>
                   {selected.archivedAt && (
-                    <>
-                      <dt>Arquivado em</dt><dd>{dateTime(selected.archivedAt)}</dd>
-                    </>
+                    <span><Archive size={14} aria-hidden="true" /> Arquivado: <strong>{dateTime(selected.archivedAt)}</strong></span>
                   )}
-                </dl>
+                </div>
 
                 {erpManagedPhysical && selected.status !== 'ARCHIVED' && (
                   <Alert title="Ajuste manual bloqueado pela política de estoque" tone="info">
@@ -539,22 +632,29 @@ export function InventoryControl() {
                   </Alert>
                 )}
 
-                <div className="actions">
+                <div className="actions detail-action-bar">
                   {selected.status !== 'ARCHIVED' ? (
                     <>
                       <Button variant="secondary" onClick={() => setEditing(selected)}>
                         <Pencil size={16} aria-hidden="true" />Editar produto
                       </Button>
-                      <Button
-                        variant="secondary"
-                        disabled={erpManagedPhysical}
-                        onClick={() => openStockAdjustment(selected)}
-                      >
-                        <ArrowUpDown size={16} aria-hidden="true" />Ajustar saldo físico
-                      </Button>
-                      <Button variant="secondary" onClick={() => createMapping(selected)}>
-                        <Plus size={16} aria-hidden="true" />Vincular anúncio
-                      </Button>
+                      {!erpManagedPhysical && (
+                        <Button
+                          variant="secondary"
+                          onClick={() => openStockAdjustment(selected)}
+                        >
+                          <ArrowUpDown size={16} aria-hidden="true" />Ajustar saldo físico
+                        </Button>
+                      )}
+                      {canLinkAnotherListing ? (
+                        <Button variant="secondary" onClick={() => createMapping(selected)}>
+                          <Plus size={16} aria-hidden="true" />Vincular anúncio
+                        </Button>
+                      ) : (
+                        <Button variant="ghost" onClick={() => change('tab', 'mappings')}>
+                          <Link2 size={16} aria-hidden="true" />Ver vínculos ({selected.mappingsCount})
+                        </Button>
+                      )}
                       <Button variant="danger" onClick={() => openArchiveDialog(selected)}>
                         <Archive size={16} aria-hidden="true" />Arquivar produto
                       </Button>
@@ -565,7 +665,7 @@ export function InventoryControl() {
                     </Button>
                   )}
                 </div>
-              </div>
+              </>
             ) : (
               <p className="muted">
                 {detailQuery.busy
@@ -573,63 +673,193 @@ export function InventoryControl() {
                   : 'Produto fora da página de estoque atual. O histórico abaixo consulta o SKU na sessão autenticada.'}
               </p>
             )}
-          </Card>
 
-          <Ledger
-            sku={sku}
-            offset={pageOffset(params.get('ledgerOffset'))}
-            refreshKey={selected?.revision ?? 0}
-            onOffset={n => change('ledgerOffset', String(n))}
-          />
+            <hr className="workspace-divider-line" />
+
+            <Ledger
+              sku={sku}
+              offset={pageOffset(params.get('ledgerOffset'))}
+              refreshKey={selected?.revision ?? 0}
+              onOffset={n => change('ledgerOffset', String(n))}
+            />
+          </div>
         </section>
       )}
+    </div>
+  );
 
-      <Card
-        title="Mapeamentos de anúncios"
-        description="Página de vínculos do negócio; inclui SKU, loja e controle de sincronização de saldo."
-        action={<Refresh query={mappings} />}
-      >
-        <QueryState query={mappings} empty={mappings.data?.data.length === 0}>
-          <div className="mapping-list">
-            {mappings.data?.data.map(m => (
-              <article className="mapping-row" key={m.id}>
-                <div>
+  const mappingsTabContent = (
+    <Card
+      title="Mapeamentos de anúncios"
+      description="Vínculos entre SKUs canônicos e anúncios externos. A sincronização de saldo do Hub é independente de revisões ou pausas aplicadas pelo marketplace."
+      action={<Refresh query={mappings} />}
+    >
+      <QueryState query={mappings} empty={mappingsList.length === 0}>
+        <div className="mapping-list">
+          {mappingsList.map(m => (
+            <article className="mapping-row" key={m.id}>
+              <div className="stack-tight">
+                <div className="actions">
                   <h3>{m.sku}</h3>
-                  <p>{connections.data?.data.find(c => c.id === m.connectionId)?.name ?? `Loja ${m.connectionId}`}</p>
-                  <p className="muted">
-                    {m.marketplace} · {m.externalItemId}
-                    {m.externalVariantId ? ` · variação ${m.externalVariantId}` : ' · sem variação'}
-                  </p>
+                  <Badge value={m.marketplace} tone="neutral">{m.marketplace === 'MERCADO_LIVRE' ? 'Mercado Livre' : m.marketplace}</Badge>
                 </div>
-                <div className="mapping-meta">
-                  <Badge value={m.implementation === 'NOT_IMPLEMENTED' ? 'NOT_IMPLEMENTED' : m.syncEnabled === 'Y' ? 'ACTIVE' : 'DISABLED'} />
-                  <p>Último saldo enviado: {m.lastSyncQuantity == null ? 'Sem envio' : `${m.lastSyncQuantity} un.`}</p>
-                  <p className="muted">
-                    {dateTime(m.lastSyncedAt)}
-                    {m.lastSyncError ? ` · ${m.lastSyncError}` : ''}
-                  </p>
-                  {m.implementation === 'IMPLEMENTED' && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => toggleMappingSync(m)}
-                    >
-                      {m.syncEnabled === 'Y' ? 'Desativar sincronização' : 'Ativar sincronização'}
-                    </Button>
-                  )}
-                </div>
-              </article>
-            ))}
+                <p>{connections.data?.data.find(c => c.id === m.connectionId)?.name ?? `Loja ${m.connectionId}`}</p>
+                <p className="muted">
+                  ID: <code>{m.externalItemId}</code>
+                  {m.externalVariantId ? <> · variação <code>{m.externalVariantId}</code></> : ' · anúncio sem variação'}
+                </p>
+              </div>
+              <div className="mapping-meta">
+                {m.implementation === 'NOT_IMPLEMENTED' ? (
+                  <Badge value="NOT_IMPLEMENTED" />
+                ) : m.syncEnabled === 'Y' ? (
+                  <Badge value="SYNC_ACTIVE" tone="success">Sync ativa</Badge>
+                ) : (
+                  <Badge value="SYNC_DISABLED" tone="neutral">Sync desativada</Badge>
+                )}
+                <p>Último saldo enviado: {m.lastSyncQuantity == null ? 'Sem envio' : `${m.lastSyncQuantity} un.`}</p>
+                <p className="muted">
+                  {dateTime(m.lastSyncedAt)}
+                  {m.lastSyncError ? ` · ${m.lastSyncError}` : ''}
+                </p>
+                {m.implementation === 'IMPLEMENTED' && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => toggleMappingSync(m)}
+                  >
+                    {m.syncEnabled === 'Y' ? 'Desativar sincronização' : 'Ativar sincronização'}
+                  </Button>
+                )}
+              </div>
+            </article>
+          ))}
+        </div>
+      </QueryState>
+      <Pager
+        context="mapeamentos"
+        offset={mapOffset}
+        length={mappingsList.length}
+        busy={mappings.busy}
+        onChange={n => change('mappingsOffset', String(n))}
+      />
+    </Card>
+  );
+
+  return (
+    <div className="stack page">
+      <PageTitle
+        eyebrow="Catálogo central"
+        title="Estoque canônico"
+        description="Cadastre produtos, acompanhe saldos e gerencie vínculos rastreáveis por canal."
+      >
+        <div className="actions">
+          <Button variant={importing ? 'primary' : 'secondary'} onClick={() => setImporting(prev => !prev)}>
+            <Download size={18} aria-hidden="true" />
+            {importing ? 'Ocultar importação' : 'Importar catálogo'}
+          </Button>
+          <Button onClick={() => setCreating(true)}>
+            <Plus size={18} aria-hidden="true" />Novo produto
+          </Button>
+          <Refresh query={inventory} />
+        </div>
+      </PageTitle>
+
+      {settings?.primarySelectionPending && (
+        <Alert title="Nova conexão principal necessária" tone="warning">
+          {label(settings.primaryPendingReason)} Nenhuma outra fonte foi selecionada automaticamente.{' '}
+          <Link to="/connections">Escolher em Conexões</Link>
+        </Alert>
+      )}
+
+      {importing && (
+        <>
+          <CatalogImportPanel
+            initialSourceKey={importSourceParam}
+            onImported={reloadAll}
+            onClose={() => {
+              setImporting(false);
+              if (importSourceParam) {
+                setParams(prev => {
+                  const next = new URLSearchParams(prev);
+                  next.delete('importSource');
+                  return next;
+                });
+              }
+            }}
+          />
+          <div className="section-divider-label" role="separator">
+            <span>Seu catálogo no Hub</span>
           </div>
-        </QueryState>
-        <Pager
-          context="mapeamentos"
-          offset={mapOffset}
-          length={mappings.data?.data.length ?? 0}
-          busy={mappings.busy}
-          onChange={n => change('mappingsOffset', String(n))}
-        />
-      </Card>
+        </>
+      )}
+
+      <div className="inventory-kpi-grid" role="region" aria-label="Resumo do estoque na página">
+        <div className="inventory-kpi-card">
+          <span className="detail-kpi-label"><Package size={15} aria-hidden="true" />Produtos na página</span>
+          <strong className="inventory-kpi-value">{number(pageProducts.length)}</strong>
+        </div>
+        <div className="inventory-kpi-card">
+          <span className="detail-kpi-label"><Boxes size={15} aria-hidden="true" />Físico somado</span>
+          <strong className="inventory-kpi-value">{number(totals.physical)} <span>un.</span></strong>
+        </div>
+        <div className="inventory-kpi-card">
+          <span className="detail-kpi-label"><Lock size={15} aria-hidden="true" />Reservado</span>
+          <strong className="inventory-kpi-value">{number(totals.reserved)} <span>un.</span></strong>
+        </div>
+        <div className="inventory-kpi-card inventory-kpi-card--accent">
+          <span className="detail-kpi-label"><CheckCircle2 size={15} aria-hidden="true" />Disponível</span>
+          <strong className="inventory-kpi-value">{number(totals.available)} <span>un.</span></strong>
+        </div>
+      </div>
+
+      <div className="policy-strip" role="region" aria-label="Política de catálogo e estoque">
+        <div className="policy-strip-item">
+          <div className="field-icon-label">
+            <Star size={14} aria-hidden="true" />
+            <span className="oh-overline">Referência principal de entrada</span>
+          </div>
+          <p>
+            <strong>
+              {settings?.primarySource
+                ? `${settings.primarySource.name} (${label(settings.primarySource.kind)})`
+                : 'Não definida'}
+            </strong>
+          </p>
+          <p className="oh-hint">
+            Pré-seleciona a origem de importações futuras sem alterar o estoque físico.{' '}
+            <Link to="/connections">Configurar em Conexões</Link>
+          </p>
+        </div>
+        <div className="policy-strip-item">
+          <div className="field-icon-label">
+            <ShieldCheck size={14} aria-hidden="true" />
+            <span className="oh-overline">Origem do estoque físico</span>
+          </div>
+          <p><strong>{label(settings?.stockAuthority ?? 'HUB')}</strong></p>
+          <p className="oh-hint">
+            Disponível é sempre calculado pelo Hub considerando físico, reservas e margem de segurança.
+          </p>
+        </div>
+      </div>
+
+      <Tabs
+        label="Seções do estoque canônico"
+        value={tabParam}
+        onValueChange={nextTab => change('tab', nextTab)}
+        items={[
+          {
+            id: 'catalog',
+            label: `Catálogo de produtos (${pageProducts.length})`,
+            content: catalogTabContent,
+          },
+          {
+            id: 'mappings',
+            label: `Vínculos de anúncios (${mappingsList.length})`,
+            content: mappingsTabContent,
+          },
+        ]}
+      />
 
       <MutationDialog key={mutation?.title ?? 'closed'} mutation={mutation} close={() => setMutation(null)} />
       {creating && (
@@ -637,7 +867,12 @@ export function InventoryControl() {
           close={() => setCreating(false)}
           saved={savedProduct => {
             reloadAll();
-            change('sku', savedProduct.sku);
+            setParams(prev => {
+              const next = new URLSearchParams(prev);
+              next.set('tab', 'catalog');
+              next.set('sku', savedProduct.sku);
+              return next;
+            });
           }}
         />
       )}
@@ -656,16 +891,22 @@ export function InventoryControl() {
 }
 
 function Ledger({ sku, offset, refreshKey, onOffset }: { sku: string; offset: number; refreshKey: number; onOffset: (n: number) => void }) {
-  const ledger = useQuery<Page<Movement>>(`/api/v1/inventory/${encodeURIComponent(sku)}/ledger?limit=10&offset=${offset}`);
+  const ledger = useQuery<Page<Movement>>(`/api/v1/inventory/${encodeURIComponent(sku)}/ledger?limit=10&offset=${offset}`, 30000);
   useEffect(() => {
     if (refreshKey > 0) ledger.reload();
   }, [refreshKey]);
   return (
-    <Card
-      title="Livro de movimentações"
-      description="availableAfter é físico menos reservado, sem descontar a segurança."
-      action={<Refresh query={ledger} />}
-    >
+    <div className="stack">
+      <div className="section-heading">
+        <div className="ledger-heading">
+          <History size={18} aria-hidden="true" />
+          <div>
+            <h3>Livro de movimentações</h3>
+            <p className="oh-hint">availableAfter é físico menos reservado, sem descontar a segurança.</p>
+          </div>
+        </div>
+        <Refresh query={ledger} />
+      </div>
       <QueryState query={ledger} empty={ledger.data?.data.length === 0}>
         <DataTable
           data={ledger.data?.data ?? []}
@@ -677,24 +918,18 @@ function Ledger({ sku, offset, refreshKey, onOffset }: { sku: string; offset: nu
               label: 'Motivo',
               render: m => (
                 <div>
-                  <span>{label(m.reason)}</span>
+                  <strong>{label(m.reason)}</strong>
                   {m.note && <p className="oh-hint">{m.note}</p>}
                 </div>
               ),
             },
-            { key: 'delta', label: 'Delta disponível', align: 'right', render: m => number(m.delta) },
+            { key: 'delta', label: 'Delta disponível', align: 'right', render: m => m.delta > 0 ? `+${m.delta}` : m.delta },
             { key: 'after', label: 'Saldo após (sem segurança)', align: 'right', render: m => m.availableAfter },
-            { key: 'date', label: 'Horário', render: m => dateTime(m.timestamp) },
+            { key: 'time', label: 'Horário', render: m => dateTime(m.timestamp) },
           ]}
         />
+        <Pager context="movimentações" offset={offset} length={ledger.data?.data.length ?? 0} busy={ledger.busy} onChange={onOffset} />
       </QueryState>
-      <Pager
-        context="movimentações"
-        offset={offset}
-        length={ledger.data?.data.length ?? 0}
-        busy={ledger.busy}
-        onChange={onOffset}
-      />
-    </Card>
+    </div>
   );
 }

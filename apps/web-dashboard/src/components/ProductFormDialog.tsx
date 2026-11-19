@@ -1,8 +1,22 @@
 import { useRef, useState, type FormEvent } from 'react';
 import { Alert, Button, Dialog, Field, Input, Select, Textarea, useToast } from '@omnihub/ui';
+import {
+  AlertTriangle,
+  Boxes,
+  CheckCircle2,
+  Coins,
+  FileText,
+  Image as ImageIcon,
+  Layers,
+  Package,
+  Shield,
+  Sparkles,
+  Tag,
+} from 'lucide-react';
 import { api, ApiError, errorText } from '../api/client';
 import type { Product } from '../api/contracts';
 import { useSession } from '../auth';
+import { currency } from './shared';
 import { TurnstileWidget } from './TurnstileWidget';
 
 const MAX_INTEGER = 2_147_483_647;
@@ -46,6 +60,18 @@ function isValidOptionalUrl(raw: string): boolean {
   }
 }
 
+function suggestSkuFromText(title: string, variantLabel: string): string {
+  const combined = [title, variantLabel].filter(Boolean).join(' ').trim();
+  const slug = combined
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  return slug ? `SKU-${slug}` : `SKU-${Math.floor(1000 + Math.random() * 9000)}`;
+}
+
 export function ProductFormDialog({
   product,
   close,
@@ -70,12 +96,17 @@ export function ProductFormDialog({
   const [imageUrl, setImageUrl] = useState(product?.imageUrl ?? '');
   const [variantGroup, setVariantGroup] = useState(product?.variantGroup ?? '');
   const [variantLabel, setVariantLabel] = useState(product?.variantLabel ?? '');
+  const [imageBroken, setImageBroken] = useState(false);
 
-  const [touched, setTouched] = useState(false);
+  const [touchedFields, setTouchedFields] = useState<Record<string, boolean>>({});
+  const [submitted, setSubmitted] = useState(false);
   const [token, setToken] = useState<string | null>(null);
   const [epoch, setEpoch] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
+
+  const touch = (field: string) => setTouchedFields(prev => (prev[field] ? prev : { ...prev, [field]: true }));
+  const showError = (field: string) => submitted || Boolean(touchedFields[field]);
 
   const canEditSku = !isEdit || (product?.status === 'DRAFT' && (product?.mappingsCount ?? 0) === 0);
   const skuTrimmed = sku.trim();
@@ -83,12 +114,19 @@ export function ProductFormDialog({
   const titleTrimmed = title.trim();
   const titleValid = titleTrimmed.length >= 1 && titleTrimmed.length <= 500;
   const priceCents = parseBrlToCents(priceText);
-  const initialStock = isEdit ? 0 : parseNonNegativeInt(initialStockText);
+  const initialStock = isEdit ? (product?.currentStock ?? 0) : parseNonNegativeInt(initialStockText);
   const safetyStock = parseNonNegativeInt(safetyStockText);
   const imageValid = isValidOptionalUrl(imageUrl);
+  const showImagePreview = Boolean(imageUrl.trim()) && imageValid && !imageBroken;
   const descriptionValid = description.trim().length <= 4000;
   const variantGroupValid = variantGroup.trim().length <= 120;
   const variantLabelValid = variantLabel.trim().length <= 120;
+
+  const previewPhysical = initialStock ?? 0;
+  const previewReserved = product?.reservedStock ?? 0;
+  const previewSafety = safetyStock ?? 0;
+  const previewAvailable = Math.max(0, previewPhysical - previewReserved - previewSafety);
+  const safetyExceedsPhysical = previewSafety > 0 && previewPhysical > 0 && previewSafety >= previewPhysical - previewReserved;
 
   const valid =
     skuValid &&
@@ -105,7 +143,7 @@ export function ProductFormDialog({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setTouched(true);
+    setSubmitted(true);
     if (!valid || !token || busy || priceCents === null || safetyStock === null) return;
     const challenge = token;
     setToken(null);
@@ -168,6 +206,7 @@ export function ProductFormDialog({
   return (
     <Dialog
       open
+      size="lg"
       dismissDisabled={busy}
       onOpenChange={open => { if (!open && !busy) close(); }}
       onCloseAutoFocus={event => { if (opener.current?.isConnected) { event.preventDefault(); opener.current.focus(); } }}
@@ -178,183 +217,272 @@ export function ProductFormDialog({
           : 'Cria o produto no Hub com linha de base auditada. Salvar como rascunho ou ativo não publica anúncios nos canais.'
       }
     >
-      <form className="stack" noValidate onSubmit={submit}>
-        <div className="form-grid">
+      <form className="stack product-modal-form" noValidate onSubmit={submit}>
+        <section className="modal-section stack">
+          <div className="modal-section-header">
+            <Package size={18} aria-hidden="true" />
+            <div>
+              <h3>Identificação no catálogo</h3>
+              <p className="oh-hint">Defina o título, a situação no Hub e o SKU único por variação.</p>
+            </div>
+          </div>
+
           <Field
-            label="SKU canônico"
+            label="Título do produto"
             required
-            hint={canEditSku ? 'Identificador único por variação no seu negócio, sem espaços.' : 'SKU fixo após ativação ou vínculo para preservar histórico.'}
-            error={touched && !skuValid ? 'Informe um SKU de 1 a 100 caracteres, sem espaços.' : undefined}
+            error={showError('title') && !titleValid ? 'Informe um título com até 500 caracteres.' : undefined}
           >
             <Input
-              name="sku"
+              name="title"
               required
-              maxLength={100}
-              value={sku}
-              onChange={e => setSku(e.target.value)}
-              onBlur={() => setTouched(true)}
-              placeholder="Ex.: CAM-AZUL-M"
-              disabled={busy || !canEditSku}
-            />
-          </Field>
-
-          <Field
-            label="Situação"
-            required
-            hint="Rascunho impede sincronização de saldo até ser ativado."
-          >
-            <Select name="status" value={status} onChange={e => setStatus(e.target.value as 'DRAFT' | 'ACTIVE')} disabled={busy}>
-              <option value="ACTIVE">Ativo</option>
-              <option value="DRAFT">Rascunho</option>
-            </Select>
-          </Field>
-        </div>
-
-        <Field
-          label="Título do produto"
-          required
-          error={touched && !titleValid ? 'Informe um título com até 500 caracteres.' : undefined}
-        >
-          <Input
-            name="title"
-            required
-            maxLength={500}
-            value={title}
-            onChange={e => setTitle(e.target.value)}
-            onBlur={() => setTouched(true)}
-            placeholder="Ex.: Camiseta Algodão Azul · Tamanho M"
-            disabled={busy}
-          />
-        </Field>
-
-        <div className="form-grid">
-          <Field
-            label="Preço base (R$)"
-            required
-            hint="Convertido para centavos inteiros no envio."
-            error={touched && priceCents === null ? 'Informe um valor válido, ex.: 149,90.' : undefined}
-          >
-            <Input
-              name="price"
-              required
-              inputMode="decimal"
-              value={priceText}
-              onChange={e => setPriceText(e.target.value)}
-              onBlur={() => setTouched(true)}
-              placeholder="149,90"
+              maxLength={500}
+              value={title}
+              onChange={e => setTitle(e.target.value)}
+              onBlur={() => touch('title')}
+              placeholder="Ex.: Camiseta Algodão Azul · Tamanho M"
               disabled={busy}
             />
           </Field>
 
-          {!isEdit && (
+          <div className="form-grid">
             <Field
-              label="Estoque físico inicial"
+              label="SKU canônico"
               required
-              hint="Registrado como linha de base auditada no livro de movimentações."
-              error={touched && initialStock === null ? 'Informe um número inteiro não negativo.' : undefined}
+              hint={canEditSku ? 'Sem espaços. Use o botão ao lado para sugerir a partir do título.' : 'SKU fixo após ativação ou vínculo para preservar histórico.'}
+              error={showError('sku') && !skuValid ? 'Informe um SKU de 1 a 100 caracteres, sem espaços.' : undefined}
+            >
+              <div className="input-with-action">
+                <Input
+                  name="sku"
+                  required
+                  maxLength={100}
+                  value={sku}
+                  onChange={e => setSku(e.target.value)}
+                  onBlur={() => touch('sku')}
+                  placeholder="Ex.: CAM-AZUL-M"
+                  disabled={busy || !canEditSku}
+                />
+                {canEditSku && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => {
+                      setSku(suggestSkuFromText(title, variantLabel));
+                      touch('sku');
+                    }}
+                    title="Gerar SKU sugerido a partir do título"
+                  >
+                    <Sparkles size={14} aria-hidden="true" />Sugerir
+                  </Button>
+                )}
+              </div>
+            </Field>
+
+            <Field
+              label="Situação"
+              required
+              hint="Rascunho impede sincronização de saldo até ser ativado."
+            >
+              <Select name="status" value={status} onChange={e => setStatus(e.target.value as 'DRAFT' | 'ACTIVE')} disabled={busy}>
+                <option value="ACTIVE">Ativo · pronto para vínculos e vendas</option>
+                <option value="DRAFT">Rascunho · edição interna sem sincronização</option>
+              </Select>
+            </Field>
+          </div>
+        </section>
+
+        <section className="modal-section stack">
+          <div className="modal-section-header">
+            <Coins size={18} aria-hidden="true" />
+            <div>
+              <h3>Preço e estoque canônico</h3>
+              <p className="oh-hint">Valores são convertidos para centavos inteiros; o disponível desconta reservas e margem de segurança.</p>
+            </div>
+          </div>
+
+          <div className={isEdit ? 'form-grid' : 'three-columns'}>
+            <Field
+              label="Preço base (R$)"
+              required
+              hint={priceCents !== null ? `Salvo como ${priceCents.toLocaleString('pt-BR')} centavos` : 'Ex.: 149,90'}
+              error={showError('price') && priceCents === null ? 'Informe um valor válido, ex.: 149,90.' : undefined}
             >
               <Input
-                name="initialStock"
+                name="price"
+                required
+                inputMode="decimal"
+                value={priceText}
+                onChange={e => setPriceText(e.target.value)}
+                onBlur={() => touch('price')}
+                placeholder="149,90"
+                disabled={busy}
+              />
+            </Field>
+
+            {!isEdit && (
+              <Field
+                label="Estoque físico inicial"
+                required
+                hint="Registrado como linha de base auditada."
+                error={showError('initialStock') && initialStock === null ? 'Informe um número inteiro não negativo.' : undefined}
+              >
+                <Input
+                  name="initialStock"
+                  type="number"
+                  min={0}
+                  step={1}
+                  required
+                  value={initialStockText}
+                  onChange={e => setInitialStockText(e.target.value)}
+                  onBlur={() => touch('initialStock')}
+                  disabled={busy}
+                />
+              </Field>
+            )}
+
+            <Field
+              label="Margem de segurança"
+              required
+              hint="Unidades retidas contra overselling."
+              error={showError('safetyStock') && safetyStock === null ? 'Informe um número inteiro não negativo.' : undefined}
+            >
+              <Input
+                name="safetyStock"
                 type="number"
                 min={0}
                 step={1}
                 required
-                value={initialStockText}
-                onChange={e => setInitialStockText(e.target.value)}
-                onBlur={() => setTouched(true)}
+                value={safetyStockText}
+                onChange={e => setSafetyStockText(e.target.value)}
+                onBlur={() => touch('safetyStock')}
                 disabled={busy}
               />
             </Field>
+          </div>
+
+          <div className="live-stock-preview" aria-live="polite">
+            <div className="live-preview-item">
+              <Tag size={15} aria-hidden="true" />
+              <span>Preço: <strong>{priceCents !== null ? currency(priceCents) : '—'}</strong></span>
+            </div>
+            <div className="live-preview-item">
+              <Boxes size={15} aria-hidden="true" />
+              <span>Físico: <strong>{previewPhysical} un.</strong></span>
+            </div>
+            <div className="live-preview-item">
+              <Shield size={15} aria-hidden="true" />
+              <span>Segurança: <strong>{previewSafety} un.</strong></span>
+            </div>
+            <div className={`live-preview-item ${safetyExceedsPhysical ? 'live-preview-item--warn' : 'live-preview-item--ok'}`}>
+              {safetyExceedsPhysical ? <AlertTriangle size={15} aria-hidden="true" /> : <CheckCircle2 size={15} aria-hidden="true" />}
+              <span>Disponível imediato: <strong>{previewAvailable} un.</strong></span>
+            </div>
+          </div>
+
+          {isEdit && (
+            <p className="oh-hint">
+              Alterações de estoque físico devem ser registradas pela ação de ajuste manual auditado. O saldo reservado é controlado exclusivamente pelos pedidos.
+            </p>
           )}
+        </section>
+
+        <section className="modal-section stack">
+          <div className="modal-section-header">
+            <Layers size={18} aria-hidden="true" />
+            <div>
+              <h3>Variação, mídia e descrição</h3>
+              <p className="oh-hint">Campos opcionais compartilhados no catálogo central do Hub.</p>
+            </div>
+          </div>
+
+          <div className="form-grid">
+            <Field
+              label="Grupo de variação (opcional)"
+              hint="Apenas agrupamento visual. Cada SKU conserva seu próprio saldo."
+              error={showError('variantGroup') && !variantGroupValid ? 'Máximo de 120 caracteres.' : undefined}
+            >
+              <Input
+                name="variantGroup"
+                maxLength={120}
+                value={variantGroup}
+                onChange={e => setVariantGroup(e.target.value)}
+                onBlur={() => touch('variantGroup')}
+                placeholder="Ex.: Camiseta Algodão"
+                disabled={busy}
+              />
+            </Field>
+
+            <Field
+              label="Rótulo da variação (opcional)"
+              hint="Ex.: Azul · M ou 110V."
+              error={showError('variantLabel') && !variantLabelValid ? 'Máximo de 120 caracteres.' : undefined}
+            >
+              <Input
+                name="variantLabel"
+                maxLength={120}
+                value={variantLabel}
+                onChange={e => setVariantLabel(e.target.value)}
+                onBlur={() => touch('variantLabel')}
+                placeholder="Ex.: Azul · M"
+                disabled={busy}
+              />
+            </Field>
+          </div>
+
+          <div className="media-preview-row">
+            <div className="media-preview-box" aria-hidden="true">
+              {showImagePreview ? (
+                <img
+                  src={imageUrl.trim()}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  onError={() => setImageBroken(true)}
+                />
+              ) : (
+                <ImageIcon size={24} />
+              )}
+            </div>
+            <div className="media-preview-field">
+              <Field
+                label="URL da imagem (opcional)"
+                hint="Endereço http(s) público para prévia instantânea no painel."
+                error={showError('imageUrl') && !imageValid ? 'Informe uma URL http(s) válida sem credenciais.' : undefined}
+              >
+                <Input
+                  name="imageUrl"
+                  type="url"
+                  maxLength={1000}
+                  value={imageUrl}
+                  onChange={e => {
+                    setImageUrl(e.target.value);
+                    setImageBroken(false);
+                  }}
+                  onBlur={() => touch('imageUrl')}
+                  placeholder="https://exemplo.com/imagem.jpg"
+                  disabled={busy}
+                />
+              </Field>
+            </div>
+          </div>
 
           <Field
-            label="Margem de segurança"
-            required
-            hint="Unidades mantidas como margem antes de calcular o disponível."
-            error={touched && safetyStock === null ? 'Informe um número inteiro não negativo.' : undefined}
+            label="Descrição (opcional)"
+            hint={`${description.length.toLocaleString('pt-BR')} / 4.000 caracteres`}
+            error={showError('description') && !descriptionValid ? 'Máximo de 4000 caracteres.' : undefined}
           >
-            <Input
-              name="safetyStock"
-              type="number"
-              min={0}
-              step={1}
-              required
-              value={safetyStockText}
-              onChange={e => setSafetyStockText(e.target.value)}
-              onBlur={() => setTouched(true)}
+            <Textarea
+              name="description"
+              maxLength={4000}
+              value={description}
+              onChange={e => setDescription(e.target.value)}
+              onBlur={() => touch('description')}
+              placeholder="Detalhes comerciais compartilhados no catálogo do Hub."
               disabled={busy}
             />
           </Field>
-        </div>
-
-        <div className="form-grid">
-          <Field
-            label="Grupo de variação (opcional)"
-            hint="Apenas agrupamento visual. Cada SKU conserva seu próprio saldo."
-            error={touched && !variantGroupValid ? 'Máximo de 120 caracteres.' : undefined}
-          >
-            <Input
-              name="variantGroup"
-              maxLength={120}
-              value={variantGroup}
-              onChange={e => setVariantGroup(e.target.value)}
-              placeholder="Ex.: Camiseta Algodão"
-              disabled={busy}
-            />
-          </Field>
-
-          <Field
-            label="Rótulo da variação (opcional)"
-            hint="Ex.: Azul · M ou 110V."
-            error={touched && !variantLabelValid ? 'Máximo de 120 caracteres.' : undefined}
-          >
-            <Input
-              name="variantLabel"
-              maxLength={120}
-              value={variantLabel}
-              onChange={e => setVariantLabel(e.target.value)}
-              placeholder="Ex.: Azul · M"
-              disabled={busy}
-            />
-          </Field>
-        </div>
-
-        <Field
-          label="Descrição (opcional)"
-          error={touched && !descriptionValid ? 'Máximo de 4000 caracteres.' : undefined}
-        >
-          <Textarea
-            name="description"
-            maxLength={4000}
-            value={description}
-            onChange={e => setDescription(e.target.value)}
-            placeholder="Detalhes comerciais compartilhados no catálogo do Hub."
-            disabled={busy}
-          />
-        </Field>
-
-        <Field
-          label="URL da imagem (opcional)"
-          hint="Endereço http(s) público para prévia no painel."
-          error={touched && !imageValid ? 'Informe uma URL http(s) válida sem credenciais.' : undefined}
-        >
-          <Input
-            name="imageUrl"
-            type="url"
-            maxLength={1000}
-            value={imageUrl}
-            onChange={e => setImageUrl(e.target.value)}
-            onBlur={() => setTouched(true)}
-            placeholder="https://exemplo.com/imagem.jpg"
-            disabled={busy}
-          />
-        </Field>
-
-        {isEdit && (
-          <p className="oh-hint">
-            Alterações de estoque físico devem ser registradas pela ação de ajuste manual auditado. O saldo reservado é controlado exclusivamente pelos pedidos.
-          </p>
-        )}
+        </section>
 
         {error != null && (
           <Alert
@@ -370,6 +498,7 @@ export function ProductFormDialog({
         <div className="actions dialog-actions">
           <Button variant="secondary" onClick={close} disabled={busy}>Cancelar</Button>
           <Button type="submit" disabled={!valid || !token} loading={busy}>
+            <FileText size={16} aria-hidden="true" />
             {isEdit ? 'Salvar alterações' : status === 'DRAFT' ? 'Salvar rascunho' : 'Cadastrar produto'}
           </Button>
         </div>

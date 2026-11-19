@@ -1,5 +1,5 @@
 import { requireConnection, requireDestination, type WorkspaceContext } from '../services/context';
-import { approvedErpOrigin } from '../config/erp-target';
+import { approvedErpOriginForDestination } from '../config/erp-target';
 import { Elysia, t } from 'elysia';
 import { MeliNotificationSchema, verifyInternalBody } from '@omnihub/marketplace-adapters';
 import { connections as connectionTable, erpDestinations, products, type Database } from '@omnihub/database';
@@ -62,12 +62,16 @@ export function pipelineRoutes(db: Database, runtime: PipelineRuntime, scope: (r
   };
   const connectionResponse = t.Object({ data: t.Array(t.Object({ id: t.String(), name: t.String(), transportMode: t.String(), state: t.String(), status: t.String(), checkedAt: nullableString, latencyMs: t.Nullable(t.Number()) })) });
   const restock = async (request: Request, destinationId?: string) => {
-    const target = runtime.erpTargets?.find(t => t.erpDestinationId === destinationId);
+    let target = runtime.erpTargets?.find(t => t.erpDestinationId === destinationId);
+    if (!target && destinationId && runtime.managedMockErp) {
+      await runtime.managedMockErp.ensureHydrated();
+      target = runtime.erpTargets?.find(t => t.erpDestinationId === destinationId);
+    }
     const raw = await rawBody(request);
     // Authenticate raw bytes before parsing, including on the retired unscoped endpoint.
     if (!target || !verifyInternalBody(raw, target.webhookSecret, request.headers.get('x-erp-signature'))) throw new HubError(403, 'INVALID_ERP_SIGNATURE', 'Assinatura ERP inválida.');
     const destination = await requireDestination(db, target, target.erpDestinationId);
-    if (destination.configKey !== target.configKey || destination.endpointOrigin !== approvedErpOrigin(target.url)) throw new HubError(409, 'ERP_DESTINATION_CONFIG_MISMATCH', 'Destino ERP incompatível com o registro permitido.');
+    if (destination.configKey !== target.configKey || destination.endpointOrigin !== approvedErpOriginForDestination(target.url, destination.providerKind)) throw new HubError(409, 'ERP_DESTINATION_CONFIG_MISMATCH', 'Destino ERP incompatível com o registro permitido.');
     const value = parseJson(raw);
     if (!value || typeof value !== 'object' || Object.keys(value).some(k => !['movementId','sku','quantity'].includes(k)) || !('sku' in value) || typeof value.sku !== 'string' || !('quantity' in value) || typeof value.quantity !== 'number' || !Number.isInteger(value.quantity) || !('movementId' in value) || typeof value.movementId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.movementId)) throw new HubError(422, 'INVALID_ERP_MOVEMENT', 'Movimentação ERP inválida.');
     const [product] = await db.select().from(products).where(and(eq(products.workspaceId, target.workspaceId), eq(products.sku, value.sku)));
@@ -146,6 +150,7 @@ export function pipelineRoutes(db: Database, runtime: PipelineRuntime, scope: (r
     .get('/api/v1/dashboard/connections', ({ request }) => connections(request), { response: { 200: connectionResponse }, detail: { tags: ['Dashboard'], security: [{ sessionCookie: [] }] } })
     .post('/api/v1/dashboard/connections/check', async ({ request }) => {
       const context = scope(request);
+      await runtime.managedMockErp?.ensureHydrated(context.workspaceId);
       const probe = async (id: string, run: () => Promise<void>) => {
         const begin = performance.now();
         try { await run(); checks.set(`${context.workspaceId}:${id}`, { status: 'AVAILABLE', checkedAt: new Date().toISOString(), latencyMs: performance.now() - begin }); }

@@ -1,7 +1,15 @@
 import type {
   CanonicalProduct,
   CanonicalStockMovement,
+  CatalogImportConflictCode,
+  CatalogImportItemOutcome,
+  CatalogImportJobMode,
+  CatalogImportJobStatus,
+  CatalogImportPlanAction,
   CatalogProvenanceSource,
+  ExternalCatalogItem,
+  ExternalCatalogSourceKind,
+  ExternalCatalogStockSemantics,
   PrimaryReferenceKind,
   ProductStatus,
   StockAuthorityPolicy,
@@ -36,7 +44,164 @@ export interface Connection {
   createdAt: string; checkedAt: string | null; checkStatus: string | null; latencyMs: number | null;
 }
 export interface Measurement { id: string; name: string; transportMode: Mode; state: string; status: string; checkedAt: string | null; latencyMs: number | null }
-export interface Destination { id: string; name: string; state: string; contract: string }
+export interface Destination {
+  id: string;
+  name: string;
+  state: string;
+  contract: string;
+  providerKind?: 'OPERATOR_EXTERNAL' | 'MANAGED_MOCK_TEMPLATE';
+  inMemorySimulator?: boolean;
+}
+export interface ErpDestinationStatus {
+  destinationId: string;
+  name: string;
+  state: 'ACTIVE' | 'DISABLED';
+  providerKind: 'OPERATOR_EXTERNAL' | 'MANAGED_MOCK_TEMPLATE';
+  contract: 'MOCK_ERP_V1';
+  reachable: boolean;
+  inMemorySimulator: true;
+  inMemoryLimitNotice: string;
+  instanceStartedAt: string | null;
+  catalogCount: number;
+  warehouseSkuCount: number;
+  receiptsCount: number;
+  coherent: boolean | null;
+  quiescent: boolean;
+  missingErpReceiptsCount: number;
+  unexpectedErpReceiptsCount: number;
+  unexpectedWarehouseSkusCount: number;
+  mismatchedSkusCount: number;
+  needsReconciliation: boolean;
+}
+export interface MockErpCatalogEntry {
+  id: string;
+  sku: string;
+  title: string;
+  description: string | null;
+  imageUrl: string | null;
+  basePriceCents: number;
+  status: 'ACTIVE' | 'INACTIVE';
+  variantGroup: string | null;
+  variantLabel: string | null;
+  revision: number;
+  updatedAt: string;
+  warehouseStock: number;
+}
+export interface CatalogImportSource {
+  kind: ExternalCatalogSourceKind;
+  id: string;
+  name: string;
+  platform?: string;
+  transportMode?: string;
+  providerKind?: 'OPERATOR_EXTERNAL' | 'MANAGED_MOCK_TEMPLATE';
+  state: 'ACTIVE' | 'DISABLED';
+  supported: boolean;
+  unsupportedCode: string | null;
+  unsupportedReason: string | null;
+  isPrimaryReference: boolean;
+  stockSemantics: ExternalCatalogStockSemantics;
+  stockSemanticsNotice: string;
+}
+export interface CatalogMatchedProduct {
+  id: string;
+  sku: string;
+  title: string;
+  status: ProductStatus;
+  basePriceCents: number;
+  currentStock: number;
+  reservedStock: number;
+  revision: number;
+}
+export interface EvaluatedCatalogItem {
+  item: ExternalCatalogItem;
+  effectiveSku: string | null;
+  plan: CatalogImportPlanAction;
+  conflictCode: CatalogImportConflictCode | null;
+  conflictMessage: string | null;
+  matchedProduct: CatalogMatchedProduct | null;
+  existingMappingId: string | null;
+  proposedInitialStock: number;
+  warnings: string[];
+}
+export interface CatalogImportBrowseResponse {
+  source: {
+    kind: ExternalCatalogSourceKind;
+    id: string;
+    name: string;
+    stockSemantics: ExternalCatalogStockSemantics;
+  };
+  items: EvaluatedCatalogItem[];
+  paging: {
+    total: number | null;
+    limit: number;
+    offset: number;
+    nextCursor: string | null;
+    hasMore: boolean;
+  };
+  summary: {
+    totalOnPage: number;
+    createCount: number;
+    linkCount: number;
+    updateCount: number;
+    skipCount: number;
+    conflictCount: number;
+  };
+  warnings: string[];
+}
+export interface CatalogImportJobItem {
+  id: string;
+  externalItemId: string;
+  externalVariantId: string;
+  externalSku: string | null;
+  effectiveSku: string | null;
+  title: string;
+  remoteRevision: string;
+  plannedAction: CatalogImportPlanAction;
+  outcome: CatalogImportItemOutcome;
+  conflictCode: CatalogImportConflictCode | null;
+  errorMessage: string | null;
+  productId: string | null;
+  mappingId: string | null;
+  updatedAt: string;
+}
+export interface CatalogImportJob {
+  id: string;
+  idempotencyKey: string;
+  sourceKind: ExternalCatalogSourceKind;
+  sourceId: string;
+  sourceName: string;
+  mode: CatalogImportJobMode;
+  status: CatalogImportJobStatus;
+  applyInitialStock: boolean;
+  nextCursor: string | null;
+  currentOffset: number;
+  pagesProcessed: number;
+  totalDiscovered: number;
+  eligibleCount: number;
+  processedCount: number;
+  createdCount: number;
+  linkedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  conflictCount: number;
+  failedCount: number;
+  resumable: boolean;
+  errorCode: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+  items?: CatalogImportJobItem[];
+}
+export type {
+  CatalogImportConflictCode,
+  CatalogImportItemOutcome,
+  CatalogImportJobMode,
+  CatalogImportJobStatus,
+  CatalogImportPlanAction,
+  ExternalCatalogSourceKind,
+  ExternalCatalogStockSemantics,
+};
 export interface Attempt { attemptId: string; status: string; expiresAt: string }
 export interface Mapping {
   id: string; workspaceId: string; connectionId: string; productId: string; marketplace: string;

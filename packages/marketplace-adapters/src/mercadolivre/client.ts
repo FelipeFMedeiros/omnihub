@@ -1,5 +1,13 @@
 import { Type } from '@sinclair/typebox';
+import type { ExternalCatalogItem } from '@omnihub/canonical-ir';
 import { AdapterError, type AdapterErrorCauseItem, type AdapterErrorDiagnostics, type MeliLogicalEndpoint } from '../errors';
+import {
+  normalizeMeliRawItemToCatalogItems,
+  type MeliCatalogItemReadError,
+  type MeliCatalogItemsBatchResult,
+  type MeliCatalogPageOptions,
+  type MeliCatalogPageResult,
+} from './catalog';
 import { validateMeliCallback, type MeliAuthorizationAttempt } from './oauth';
 import { decoder, decodeMeliBillingInfo, decodeMeliIdentity, decodeMeliOrder, decodeMeliShipment, externalId, type MeliBillingInfo, type MeliShipment } from './schemas';
 import {
@@ -428,6 +436,7 @@ export function resolveMeliLogicalEndpoint(path: string): MeliLogicalEndpoint {
   if (/^\/users\/[1-9][0-9]*\/applications\/[1-9][0-9]*$/.test(pathname)) return '/users/:id/applications/:appId';
   if (/^\/users\/[1-9][0-9]*$/.test(pathname)) return '/users/:id';
   if (pathname === '/items') return '/items';
+  if (pathname === '/items/bulk') return '/items/bulk';
   if (pathname === '/items/validate') return '/items/validate';
   if (/^\/items\/MLB[0-9]+\/variations\/[1-9][0-9]*$/.test(pathname)) return '/items/:id/variations/:variationId';
   if (/^\/items\/MLB[0-9]+$/.test(pathname)) return '/items/:id';
@@ -2229,6 +2238,175 @@ export class MeliClient {
         summary,
       },
     };
+  }
+
+  async #fetchCatalogItemsForIdentity(
+    itemIds: readonly string[],
+    identity: { readonly id: string },
+  ): Promise<{ readonly items: ExternalCatalogItem[]; readonly itemErrors: MeliCatalogItemReadError[] }> {
+    const items: ExternalCatalogItem[] = [];
+    const itemErrors: MeliCatalogItemReadError[] = [];
+    const uniqueIds = [...new Set(itemIds)];
+    for (let start = 0; start < uniqueIds.length; start += 20) {
+      const chunk = uniqueIds.slice(start, start + 20);
+      let bulkRaw: unknown;
+      let useSingleFallback = false;
+      try {
+        bulkRaw = await this.#get(`/items/bulk?ids=${encodeURIComponent(chunk.join(','))}`);
+      } catch (error) {
+        if (error instanceof AdapterError && error.code === 'MELI_HTTP_ERROR' && [404, 405, 501].includes(error.status)) {
+          useSingleFallback = true;
+        } else {
+          throw error;
+        }
+      }
+
+      if (useSingleFallback) {
+        for (const itemId of chunk) {
+          try {
+            const singleRaw = await this.#get(`/items/${itemId}`);
+            items.push(...normalizeMeliRawItemToCatalogItems(singleRaw, identity.id));
+          } catch (error) {
+            if (error instanceof AdapterError && [403, 404, 422].includes(error.status)) {
+              itemErrors.push({ externalItemId: itemId, httpStatus: error.status, code: error.code });
+            } else {
+              throw error;
+            }
+          }
+        }
+        continue;
+      }
+
+      if (!Array.isArray(bulkRaw)) return invalidResponse();
+      const returnedIds = new Set<string>();
+      for (const entry of bulkRaw) {
+        if (!entry || typeof entry !== 'object') return invalidResponse();
+        const row = entry as Record<string, unknown>;
+        const statusCode = typeof row.status_code === 'number' ? row.status_code : null;
+        if (statusCode === null) return invalidResponse();
+        const bodyObj = row.body && typeof row.body === 'object' ? row.body as Record<string, unknown> : null;
+        const entryId = typeof row.id === 'string' && /^MLB[0-9]+$/.test(row.id)
+          ? row.id
+          : typeof bodyObj?.id === 'string' && /^MLB[0-9]+$/.test(bodyObj.id)
+            ? bodyObj.id
+            : null;
+        if (entryId) returnedIds.add(entryId);
+        if (statusCode !== 200 || !bodyObj) {
+          itemErrors.push({
+            externalItemId: entryId ?? 'UNKNOWN',
+            httpStatus: statusCode,
+            code: statusCode === 404 ? 'MELI_ITEM_NOT_FOUND' : statusCode === 403 ? 'MELI_ITEM_FORBIDDEN' : 'MELI_HTTP_ERROR',
+          });
+          continue;
+        }
+        try {
+          items.push(...normalizeMeliRawItemToCatalogItems(bodyObj, identity.id));
+        } catch (error) {
+          if (error instanceof AdapterError && error.code === 'ADAPTER_RESOURCE_MISMATCH') {
+            itemErrors.push({ externalItemId: entryId ?? 'UNKNOWN', httpStatus: 403, code: error.code });
+          } else {
+            throw error;
+          }
+        }
+      }
+      for (const requestedId of chunk) {
+        if (!returnedIds.has(requestedId)) {
+          itemErrors.push({ externalItemId: requestedId, httpStatus: 404, code: 'MELI_ITEM_MISSING_IN_BULK' });
+        }
+      }
+    }
+    return { items, itemErrors };
+  }
+
+  /** Leitura paginada do catálogo do vendedor usando /users/:id/items/search (offset ou search_type=scan) + /items/bulk oficial. */
+  async listCatalogPage(options: MeliCatalogPageOptions = {}): Promise<MeliCatalogPageResult> {
+    const limit = options.limit ?? 20;
+    const offset = options.offset ?? 0;
+    const scanMode = options.scanMode === true || Boolean(options.cursor);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
+      throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Limite de leitura de catálogo deve estar entre 1 e 50.');
+    }
+    if (!scanMode && (!Number.isSafeInteger(offset) || offset < 0 || offset > 1000)) {
+      throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Offset de leitura de catálogo deve estar entre 0 e 1000; use scan para listas maiores.');
+    }
+    if (options.status !== undefined && !VALID_SEARCH_STATUSES.has(options.status)) {
+      throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Status de busca de anúncios inválido.');
+    }
+
+    const identity = await this.#getSellerIdentityWithAccountStatus();
+    if (!this.#options.expectedSellerId || identity.id !== this.#options.expectedSellerId || !identity.isTestUser || identity.siteId !== 'MLB') {
+      throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Leitura de catálogo habilitada somente para o vendedor de teste MLB esperado.', 403);
+    }
+
+    const searchParams = new URLSearchParams({ limit: String(limit) });
+    if (scanMode) {
+      searchParams.set('search_type', 'scan');
+      if (options.cursor?.trim()) searchParams.set('scroll_id', options.cursor.trim());
+    } else {
+      searchParams.set('offset', String(offset));
+    }
+    if (options.status) searchParams.set('status', options.status);
+
+    const searchRaw = await this.#get(`/users/${identity.id}/items/search?${searchParams.toString()}`);
+    if (!searchRaw || typeof searchRaw !== 'object') return invalidResponse();
+    const envelope = searchRaw as Record<string, unknown>;
+    if ('seller_id' in envelope && envelope.seller_id !== undefined && envelope.seller_id !== null) {
+      if (externalId(envelope.seller_id) !== identity.id) {
+        throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Resultado de busca de anúncios não pertence ao vendedor esperado.', 403);
+      }
+    }
+    if (!Array.isArray(envelope.results)) return invalidResponse();
+    const itemIds: string[] = [];
+    for (const rawId of envelope.results.slice(0, limit)) {
+      if (typeof rawId !== 'string' || !/^MLB[0-9]+$/.test(rawId)) return invalidResponse();
+      itemIds.push(rawId);
+    }
+
+    const pagingRaw = envelope.paging && typeof envelope.paging === 'object' ? envelope.paging as Record<string, unknown> : {};
+    const total = typeof pagingRaw.total === 'number' && Number.isInteger(pagingRaw.total) && pagingRaw.total >= 0 ? pagingRaw.total : null;
+    const rawScrollId = typeof envelope.scroll_id === 'string' && envelope.scroll_id.trim() ? envelope.scroll_id.trim() : null;
+
+    const { items, itemErrors } = await this.#fetchCatalogItemsForIdentity(itemIds, identity);
+    const hasMore = scanMode
+      ? Boolean(rawScrollId && itemIds.length > 0 && (total === null || itemIds.length >= limit))
+      : total !== null
+        ? offset + itemIds.length < total
+        : itemIds.length === limit;
+
+    const warnings: string[] = [];
+    if (itemErrors.length > 0) warnings.push('PARTIAL_ITEM_READ_ERRORS');
+
+    return {
+      sellerId: identity.id,
+      items,
+      itemErrors,
+      paging: {
+        total,
+        limit,
+        offset: scanMode ? 0 : offset,
+        nextCursor: scanMode && hasMore ? rawScrollId : null,
+        hasMore,
+      },
+      warnings,
+    };
+  }
+
+  /** Consulta itens específicos do vendedor via /items/bulk oficial com validação de ownership. */
+  async getCatalogItemsByIds(itemIds: readonly string[]): Promise<MeliCatalogItemsBatchResult> {
+    if (itemIds.length === 0 || itemIds.length > 100) {
+      throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Informe entre 1 e 100 anúncios para consulta.');
+    }
+    for (const id of itemIds) {
+      if (!/^MLB[0-9]+$/.test(id)) {
+        throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Identificador de anúncio MLB inválido.');
+      }
+    }
+    const identity = await this.#getSellerIdentityWithAccountStatus();
+    if (!this.#options.expectedSellerId || identity.id !== this.#options.expectedSellerId || !identity.isTestUser || identity.siteId !== 'MLB') {
+      throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Leitura de catálogo habilitada somente para o vendedor de teste MLB esperado.', 403);
+    }
+    const { items, itemErrors } = await this.#fetchCatalogItemsForIdentity(itemIds, identity);
+    return { sellerId: identity.id, items, itemErrors };
   }
 
   async loadOrderNotification(raw: unknown): Promise<MeliOrderInput> {

@@ -13,6 +13,7 @@ export function useQuery<T>(path: string | null, pollMs = 0, retainKey?: string)
     let controller: AbortController | undefined;
     let running = false;
     let disposed = false;
+    let lastSuccessAt = 0;
     const run = async () => {
       if (running || disposed) return;
       running = true;
@@ -25,7 +26,10 @@ export function useQuery<T>(path: string | null, pollMs = 0, retainKey?: string)
       });
       try {
         const data = await api.get<T>(path, controller.signal);
-        if (!disposed && sequence.current === current) setState({ key: path, retainKey, data, busy: false, updatedAt: Date.now() });
+        if (!disposed && sequence.current === current) {
+          lastSuccessAt = Date.now();
+          setState({ key: path, retainKey, data, busy: false, updatedAt: lastSuccessAt });
+        }
       } catch (error) {
         if (!disposed && sequence.current === current && !(error instanceof DOMException && error.name === 'AbortError')) setState(s => ({ ...s, error, busy: false }));
       } finally { running = false; }
@@ -33,12 +37,16 @@ export function useQuery<T>(path: string | null, pollMs = 0, retainKey?: string)
     void run();
     const tick = () => { setNow(Date.now()); if (!document.hidden && navigator.onLine && pollMs) void run(); };
     const timer = window.setInterval(tick, pollMs || 30000);
-    const wake = () => { if (!document.hidden && navigator.onLine && pollMs) void run(); };
+    const wake = () => {
+      if (document.hidden || !navigator.onLine) return;
+      if (pollMs || (lastSuccessAt > 0 && Date.now() - lastSuccessAt > 15000)) void run();
+    };
     document.addEventListener('visibilitychange', wake); window.addEventListener('online', wake);
     return () => { disposed = true; sequence.current++; controller?.abort(); clearInterval(timer); document.removeEventListener('visibilitychange', wake); window.removeEventListener('online', wake); };
   }, [path, version, pollMs, retainKey]);
   const matching = state.key === path && state.retainKey === retainKey;
   const visible = !!path && state.retainKey === retainKey && (matching || retainKey !== undefined);
+  const pollStale = pollMs > 0 && !!state.updatedAt && (now - state.updatedAt > Math.max(pollMs * 3, 90000));
   return { data: visible ? state.data : undefined, error: visible ? state.error : undefined, busy: matching ? state.busy : !!path,
-    updatedAt: visible ? state.updatedAt : undefined, stale: visible && !!state.updatedAt && (now - state.updatedAt > Math.max(pollMs * 3, 90000) || !!state.error), reload };
+    updatedAt: visible ? state.updatedAt : undefined, stale: visible && !!state.updatedAt && (pollStale || !!state.error), reload };
 }

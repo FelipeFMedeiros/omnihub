@@ -14,6 +14,7 @@ export type MeliLogicalEndpoint =
   | '/users/:id/applications/:appId'
   | '/users/test_user'
   | '/items'
+  | '/items/bulk'
   | '/items/:id'
   | '/items/:id/variations/:variationId'
   | '/items/validate'

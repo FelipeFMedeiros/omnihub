@@ -3,7 +3,7 @@ project: ominihub
 type: agent-guide
 status: active
 created_at: "2026-10-27"
-updated_at: "2026-11-18"
+updated_at: "2026-11-19"
 ---
 
 # Orientações para agentes — Omnihub
@@ -59,9 +59,11 @@ Bun 1.4+, TypeScript 5.9, Elysia 1.4, schemas `t`/TypeBox, Drizzle ORM 0.45 e Po
 - TASK-004: OAuth, webhook e worker compartilham o Hub na porta 3000. Use `bun run setup:local` e `bun run dev:mock`; `meli:authorize`/`meli:smoke` usam o Hub ativo, único escritor dos tokens do vendedor. `pipeline_jobs` distingue `LOCAL_FIXTURE` de `OFFICIAL_TEST_USER`; um worker não pode consumir o outro modo. Despacho ERP tem orçamento persistente de três tentativas. Faturamento reduz físico/reservado juntos e registra `FULFILLMENT` com delta disponível zero; não repetir `SALE`. IDs sintéticos do seed ficam desabilitados. Leituras administrativas usam token local até TASK-005; nunca incluir PII nos snapshots do navegador. Guia: `docs/integrations/task-004.md`.
 - Mock ERP (`apps/mock-erp`, porta 3002): emula latência ($250\text{ ms}$–$600\text{ ms}$) e $5\%$ de erro `503`. O `ErpDispatchService` deve aplicar retry com exponential backoff + jitter (até 3 tentativas) mantendo a reserva ativa.
 
-## GESTÃO CENTRALIZADA — ESTADO E PLANEJAMENTO (18/11/2026)
+## GESTÃO CENTRALIZADA — ESTADO E PLANEJAMENTO (19/11/2026)
 
-- Spec normativa: `C:/vault-agents/projects/ominihub/specs/gestao-centralizada-catalogo-estoque-pedidos.md`. TASK-019 entrega cadastro/edição/arquivamento, linha de base e ajuste auditados, referência principal e política do físico pelo painel. TASK-020/021/022 seguem em todo para importação, publicação remota e pedidos consolidados.
+- Spec normativa: `C:/vault-agents/projects/ominihub/specs/gestao-centralizada-catalogo-estoque-pedidos.md`. TASK-019 entrega cadastro/edição/arquivamento, linha de base e ajuste auditados, referência principal e política do físico pelo painel. TASK-020 entrega importação selecionada/em lote de Mercado Livre e Mock ERP gerenciado, com prévia, idempotência e retomada. TASK-021/022 seguem planejadas para publicação remota e pedidos consolidados.
+- Importação ALL usa etapas limitadas: `BATCH_LIMIT_REACHED` mantém o job retomável; preservar itens PENDING, cursor, filtro e tamanho de página. Retomar relê FAILED/PENDING antes de continuar páginas e não reaplica saldo inicial. Só concluir quando não houver páginas/pendências/falhas; catálogo não cria vendas nem publica anúncios.
+- Mock ERP gerenciado é dedicado por negócio e mantém catálogo/armazém/recibos em memória. Reiniciar o Hub reinicia essas instâncias; a interface oferece reconciliação explícita. Não recriar app/ERP desnecessariamente durante revisão de código nem presumir persistência corporativa.
 - Fluxo alvo do lojista: conectar → escolher referência principal → importar selecionados/todos ou cadastrar no Hub → vincular/publicar nos destinos escolhidos → gerir estoque e pedidos pelo painel.
 - Referência de importação e autoridade contínua de estoque são decisões distintas. Não somar saldos de anúncios, sobrescrever reservas, criar loops ou repetir baixa ao importar histórico.
 - Scripts da TASK-018 são ferramentas técnicas de ensaio; não exigir seu uso como UX final. ERP compatível permitido pelo servidor, sem URL/segredo arbitrário informado pelo navegador.

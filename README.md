@@ -332,8 +332,12 @@ Segredos de backend, como `JWT_SECRET`, `SHOPEE_PARTNER_KEY` e
 `CLOUDFLARE_TURNSTILE_SECRET_KEY`, nunca devem usar prefixo `VITE_`, pois esse
 prefixo torna a variável pública no bundle do futuro dashboard.
 
-## Gestão centralizada — estado em 18/11/2026
+## Gestão centralizada — estado em 19/11/2026
 
 O painel permite cadastrar, consultar, editar, arquivar e restaurar produtos, registrar linha de base e ajustes físicos auditados e controlar a sincronização dos vínculos. Em Conexões, o lojista escolhe a referência principal e a origem do físico (Hub ou ERP), com histórico e bloqueio da troca quando há trabalho pendente. A TASK-019 inclui controle de revisão e serialização de vínculos com arquivamento, rascunho e desativação de conexão.
 
-Importação de catálogo, publicação remota de produtos e lista consolidada de pedidos seguem planejadas nas TASK-020/021/022 do cofre. Referência principal de importação não implica sobrescrever estoque, reservas ou dados de outras lojas. Os scripts da TASK-018 são preparação técnica de testes. A TASK-007 (ARIMA) foi cancelada para esta entrega.
+Em **Estoque → Importar catálogo**, escolha Mercado Livre ou um Mock ERP compatível, consulte a prévia, resolva conflitos de SKU e importe selecionados ou todos. A importação completa usa etapas de até 500 itens pela interface: quando houver continuação ou falhas individuais, use **Retomar importação** no histórico. Cursor, filtro e pendências são preservados; os produtos e o saldo inicial já aplicados não são duplicados. A quantidade declarada pelo canal é uma referência; aplicar estoque inicial é uma escolha explícita, desabilitada por padrão.
+
+Em **Conexões**, é possível preparar um Mock ERP de teste dedicado e gerir seu catálogo. Ele guarda estado em memória; após reiniciar o Hub, confira a divergência e use a reconciliação explícita oferecida pela interface. Amazon e Shopee informam importação não suportada até suas expansões. Publicação remota de produtos e lista consolidada de pedidos seguem nas TASK-021/022.
+
+Referência principal de importação não implica sobrescrever estoque, reservas ou dados de outras lojas. Importar catálogo não cria pedidos nem publica anúncios remotos. Os scripts da TASK-018 são preparação técnica de testes. A TASK-007 (ARIMA) foi cancelada para esta entrega.

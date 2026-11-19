@@ -26,10 +26,30 @@ const labels: Record<string, string> = {
   PENDING_JOBS: 'há processamentos pendentes ou com falha',
   PENDING_DISPATCHES: 'há despachos ao ERP não confirmados',
   ACTIVE_RECONCILIATION: 'há reconciliação de ERP em andamento',
+  CREATE: 'Criar produto',
+  LINK_EXISTING: 'Vincular existente',
+  UPDATE_ALLOWED: 'Atualizar cadastro',
+  SKIP_IDENTICAL: 'Ignorar idêntico',
+  CONFLICT: 'Conflito',
+  RUNNING: 'Em andamento',
+  COMPLETED_WITH_ERRORS: 'Concluído com falhas',
+  LINKED: 'Vinculado',
+  UPDATED: 'Atualizado',
+  SKIPPED: 'Ignorado',
+  PAUSED: 'Pausado',
+  CLOSED: 'Encerrado',
+  UNDER_REVIEW: 'Em revisão',
+  INACTIVE: 'Inativo',
+  UNKNOWN: 'Indefinido',
+  DECLARED_AVAILABLE: 'Saldo declarado no anúncio (referência)',
+  WAREHOUSE_PHYSICAL: 'Saldo físico no Mock ERP',
+  REFERENCE_RANGE: 'Faixa de referência',
+  MANAGED_MOCK_TEMPLATE: 'Mock ERP isolado (gerenciado)',
+  OPERATOR_EXTERNAL: 'ERP dedicado (operador)',
 };
 export const label = (value: string | null | undefined) => value ? labels[value] ?? value : 'Sem registro';
 export function Badge({ value, children, tone: forcedTone }: { value: string | null | undefined; children?: ReactNode; tone?: Tone }) {
-  const tone: Tone = forcedTone ?? (['CONFIRMED', 'CONNECTED', 'AVAILABLE', 'SUCCEEDED', 'COMPLETED', 'CONSUMED'].includes(value ?? '') ? 'success' : ['FAILED', 'ERROR', 'UNAVAILABLE', 'EXHAUSTED'].includes(value ?? '') ? 'danger' : ['ACTIVE', 'DRAFT', 'QUEUED', 'PROCESSING', 'REAUTH_REQUIRED', 'PENDING', 'EXPIRED'].includes(value ?? '') ? 'warning' : 'neutral');
+  const tone: Tone = forcedTone ?? (['CONFIRMED', 'CONNECTED', 'AVAILABLE', 'SUCCEEDED', 'COMPLETED', 'CONSUMED', 'CREATE', 'CREATED', 'LINK_EXISTING', 'LINKED', 'UPDATE_ALLOWED', 'UPDATED'].includes(value ?? '') ? 'success' : ['FAILED', 'ERROR', 'UNAVAILABLE', 'EXHAUSTED', 'CONFLICT'].includes(value ?? '') ? 'danger' : ['ACTIVE', 'DRAFT', 'QUEUED', 'PROCESSING', 'REAUTH_REQUIRED', 'PENDING', 'EXPIRED', 'RUNNING', 'COMPLETED_WITH_ERRORS', 'PAUSED', 'UNDER_REVIEW'].includes(value ?? '') ? 'warning' : 'neutral');
   return <StatusBadge tone={tone}>{children ?? label(value)}</StatusBadge>;
 }
 export function PageTitle({ eyebrow, title, description, children }: { eyebrow: string; title: string; description: string; children?: ReactNode }) {

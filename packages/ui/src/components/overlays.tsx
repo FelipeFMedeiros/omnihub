@@ -3,9 +3,10 @@ import { X } from 'lucide-react';
 import type { ReactElement, ReactNode } from 'react';
 import { Button, IconButton } from './primitives';
 
-interface DialogProps { trigger?: ReactElement; title: string; description: string; children: ReactNode; footer?: ReactNode; open?: boolean; onOpenChange?: (open: boolean) => void; onCloseAutoFocus?: (event: Event) => void; dismissDisabled?: boolean }
-function Modal({ trigger, title, description, children, footer, open, onOpenChange, onCloseAutoFocus, dismissDisabled, drawer = false }: DialogProps & { drawer?: boolean }) {
-  return <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>{trigger && <DialogPrimitive.Trigger asChild>{trigger}</DialogPrimitive.Trigger>}<DialogPrimitive.Portal><DialogPrimitive.Overlay className="oh-overlay" /><DialogPrimitive.Content onCloseAutoFocus={onCloseAutoFocus} className={drawer ? 'oh-dialog oh-drawer' : 'oh-dialog'}>
+interface DialogProps { trigger?: ReactElement; title: string; description: string; children: ReactNode; footer?: ReactNode; open?: boolean; onOpenChange?: (open: boolean) => void; onCloseAutoFocus?: (event: Event) => void; dismissDisabled?: boolean; size?: 'md' | 'lg' | 'xl' }
+function Modal({ trigger, title, description, children, footer, open, onOpenChange, onCloseAutoFocus, dismissDisabled, size = 'md', drawer = false }: DialogProps & { drawer?: boolean }) {
+  const sizeClass = size === 'md' ? '' : drawer ? ` oh-drawer--${size}` : ` oh-dialog--${size}`;
+  return <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>{trigger && <DialogPrimitive.Trigger asChild>{trigger}</DialogPrimitive.Trigger>}<DialogPrimitive.Portal><DialogPrimitive.Overlay className="oh-overlay" /><DialogPrimitive.Content onCloseAutoFocus={onCloseAutoFocus} className={`${drawer ? 'oh-dialog oh-drawer' : 'oh-dialog'}${sizeClass}`}>
     <div className="oh-dialog-heading"><DialogPrimitive.Title className="oh-dialog-title">{title}</DialogPrimitive.Title><DialogPrimitive.Close asChild><IconButton variant="ghost" size="sm" disabled={dismissDisabled} label={drawer ? 'Fechar painel' : 'Fechar diálogo'}><X size={18} aria-hidden="true" /></IconButton></DialogPrimitive.Close></div>
     <DialogPrimitive.Description className="oh-hint">{description}</DialogPrimitive.Description><div className="oh-dialog-body">{children}</div>{footer && <footer className="oh-dialog-footer">{footer}</footer>}
   </DialogPrimitive.Content></DialogPrimitive.Portal></DialogPrimitive.Root>;

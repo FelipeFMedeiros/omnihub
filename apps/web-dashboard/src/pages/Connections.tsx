@@ -1,15 +1,20 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Alert, Button, Card, EmptyState, Field, Select } from '@omnihub/ui';
-import { ChevronDown, FlaskConical, Link2, Plus, Star } from 'lucide-react';
+import { ChevronDown, Download, FlaskConical, Link2, PackagePlus, Plus, RefreshCcw, Server, Star } from 'lucide-react';
 import { api } from '../api/client';
-import type { Attempt, Connection, Destination, PrimaryReferenceKind, StockAuthorityPolicy, WorkspaceCatalogSettings } from '../api/contracts';
+import type { Attempt, Connection, Destination, ErpDestinationStatus, PrimaryReferenceKind, StockAuthorityPolicy, WorkspaceCatalogSettings } from '../api/contracts';
 import { useQuery } from '../api/useQuery';
 import { Badge, dateTime, label, modeLabel, MutationDialog, number, PageTitle, QueryState, Refresh, type Mutation } from '../components/shared';
 import { AddShopDialog } from '../components/AddShopDialog';
+import { MockErpCatalogDialog } from '../components/MockErpCatalogDialog';
 
 function isCatalogSettings(value: unknown): value is WorkspaceCatalogSettings {
   return Boolean(value && typeof value === 'object' && 'stockAuthority' in value && 'revision' in value);
+}
+
+function isErpStatus(value: unknown): value is ErpDestinationStatus {
+  return Boolean(value && typeof value === 'object' && 'destinationId' in value && 'inMemorySimulator' in value);
 }
 
 function encodePrimaryValue(kind: PrimaryReferenceKind, id: string): string {
@@ -28,10 +33,12 @@ function decodePrimaryValue(value: string): { kind: PrimaryReferenceKind; id: st
 
 export function Connections() {
   const shops = useQuery<{ data: Connection[] }>('/api/v1/connections', 15000);
-  const erps = useQuery<{ data: Destination[] }>('/api/v1/erp-destinations');
-  const settingsQuery = useQuery<WorkspaceCatalogSettings>('/api/v1/workspace/catalog-settings');
+  const erps = useQuery<{ data: Destination[] }>('/api/v1/erp-destinations', 30000);
+  const settingsQuery = useQuery<WorkspaceCatalogSettings>('/api/v1/workspace/catalog-settings', 30000);
   const [mutation, setMutation] = useState<Mutation | null>(null);
   const [adding, setAdding] = useState(false);
+  const [catalogErp, setCatalogErp] = useState<Destination | null>(null);
+  const [erpStatusVersion, setErpStatusVersion] = useState(0);
   const navigate = useNavigate();
 
   const settings = isCatalogSettings(settingsQuery.data) ? settingsQuery.data : null;
@@ -53,6 +60,19 @@ export function Connections() {
     shops.reload();
     erps.reload();
     settingsQuery.reload();
+    setErpStatusVersion(v => v + 1);
+  };
+
+  const hasManagedMockErp = (erps.data?.data ?? []).some(erp => erp.providerKind === 'MANAGED_MOCK_TEMPLATE');
+
+  const provisionMockErp = () => {
+    setMutation({
+      title: 'Preparar Mock ERP de teste isolado',
+      description: 'Cria (ou reutiliza) um Mock ERP isolado para este negócio a partir do modelo aprovado pelo servidor, sem URL arbitrária, sem portas adicionais e sem compartilhar dados com outros negócios. O simulador opera em memória.',
+      submitLabel: 'Preparar Mock ERP',
+      run: token => api.post('/api/v1/erp-destinations/provision-mock', {}, token),
+      done: reloadAll,
+    });
   };
 
   const eligibleShops = (shops.data?.data ?? []).filter(
@@ -286,51 +306,51 @@ export function Connections() {
               refresh={reloadAll}
               mutate={setMutation}
               inspect={id => navigate(`/inspector?processingId=${encodeURIComponent(id)}`)}
+              openImport={() => navigate(`/inventory?importSource=${encodeURIComponent(`CONNECTION:${shop.id}`)}`)}
             />
           ))}
         </div>
       </QueryState>
 
-      <Card title="Destino ERP" description="Escolha entre os destinos permitidos para seu negócio." action={<Refresh query={erps} />}>
+      <Card
+        title="Destino ERP"
+        description="Use um destino dedicado do operador ou prepare um Mock ERP isolado permitido pelo servidor para ensaios de catálogo e pedidos."
+        action={
+          <div className="actions">
+            {!hasManagedMockErp && (
+              <Button variant="secondary" onClick={provisionMockErp}>
+                <Server size={16} aria-hidden="true" />Preparar Mock ERP de teste
+              </Button>
+            )}
+            <Refresh query={erps} />
+          </div>
+        }
+      >
         <QueryState query={erps}>
           {!erps.data?.data.length ? (
             <EmptyState
-              title="Nenhum destino ERP permitido"
-              description="Solicite ao operador a configuração de um destino dedicado ao seu negócio."
+              headingLevel={3}
+              title="Nenhum destino ERP configurado"
+              description="Prepare um Mock ERP isolado aprovado pelo servidor para cadastrar itens de teste, importar catálogo e testar o despacho sem configurar URLs ou segredos."
+              action={
+                <Button onClick={provisionMockErp}>
+                  <Server size={16} aria-hidden="true" />Preparar Mock ERP de teste
+                </Button>
+              }
             />
           ) : (
             <div className="stack">
-              {erps.data?.data.map(erp => {
-                const isPrimaryErp = settings?.primarySource?.kind === 'ERP' && settings.primarySource.id === erp.id;
-                return (
-                  <div className="mapping-row" key={erp.id}>
-                    <div>
-                      <h3>{erp.name}</h3>
-                      <p className="muted">{erp.contract}</p>
-                      <div className="actions">
-                        <Badge value={erp.state} />
-                        {isPrimaryErp && (
-                          <Badge value="PRIMARY" tone="success">
-                            <Star size={12} aria-hidden="true" /> Principal
-                          </Badge>
-                        )}
-                      </div>
-                    </div>
-                    <Button
-                      variant="secondary"
-                      disabled={erp.state === 'ACTIVE'}
-                      onClick={() => setMutation({
-                        title: `Selecionar ERP · ${erp.name}`,
-                        description: 'O servidor verificará os trabalhos pendentes antes da troca. Execuções existentes conservam seu destino, payload e orçamento de tentativas.',
-                        run: token => api.post('/api/v1/erp-destinations/select', { destinationId: erp.id }, token),
-                        done: reloadAll,
-                      })}
-                    >
-                      {erp.state === 'ACTIVE' ? 'Destino selecionado' : 'Selecionar destino'}
-                    </Button>
-                  </div>
-                );
-              })}
+              {erps.data?.data.map(erp => (
+                <ErpDestinationRow
+                  key={`${erp.id}:${erpStatusVersion}`}
+                  erp={erp}
+                  isPrimary={settings?.primarySource?.kind === 'ERP' && settings.primarySource.id === erp.id}
+                  mutate={setMutation}
+                  refresh={reloadAll}
+                  openCatalog={() => setCatalogErp(erp)}
+                  openImport={() => navigate(`/inventory?importSource=${encodeURIComponent(`ERP:${erp.id}`)}`)}
+                />
+              ))}
             </div>
           )}
         </QueryState>
@@ -347,6 +367,120 @@ export function Connections() {
 
       <MutationDialog key={mutation?.title ?? 'closed'} mutation={mutation} close={() => setMutation(null)} />
       {adding && <AddShopDialog close={() => setAdding(false)} created={reloadAll} />}
+      {catalogErp && (
+        <MockErpCatalogDialog
+          destination={catalogErp}
+          close={() => setCatalogErp(null)}
+          onChanged={reloadAll}
+          onOpenImport={() => {
+            const targetId = catalogErp.id;
+            setCatalogErp(null);
+            navigate(`/inventory?importSource=${encodeURIComponent(`ERP:${targetId}`)}`);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function ErpDestinationRow({
+  erp,
+  isPrimary,
+  mutate,
+  refresh,
+  openCatalog,
+  openImport,
+}: {
+  erp: Destination;
+  isPrimary: boolean;
+  mutate: (m: Mutation) => void;
+  refresh: () => void;
+  openCatalog: () => void;
+  openImport: () => void;
+}) {
+  const statusQuery = useQuery<ErpDestinationStatus>(`/api/v1/erp-destinations/${erp.id}/status`);
+  const status = isErpStatus(statusQuery.data) ? statusQuery.data : null;
+
+  return (
+    <div className="erp-card-row stack">
+      <div className="mapping-row">
+        <div>
+          <h3>{erp.name}</h3>
+          <p className="muted">
+            {erp.contract} · {label(erp.providerKind ?? 'OPERATOR_EXTERNAL')}
+          </p>
+          <div className="actions">
+            <Badge value={erp.state} />
+            {isPrimary && (
+              <Badge value="PRIMARY" tone="success">
+                <Star size={12} aria-hidden="true" /> Principal
+              </Badge>
+            )}
+            {status && (
+              <Badge value={status.reachable ? 'AVAILABLE' : 'UNAVAILABLE'} />
+            )}
+            {status && status.coherent === true && (
+              <Badge value="COHERENT" tone="success">Coerente com o Hub</Badge>
+            )}
+            {status && status.needsReconciliation && (
+              <Badge value="NEEDS_RECONCILE" tone="warning">Reconciliação necessária</Badge>
+            )}
+          </div>
+        </div>
+        <div className="actions">
+          <Button variant="secondary" onClick={openCatalog}>
+            <PackagePlus size={16} aria-hidden="true" />Gerenciar catálogo ERP
+          </Button>
+          {erp.state === 'ACTIVE' && (
+            <Button variant="secondary" onClick={openImport}>
+              <Download size={16} aria-hidden="true" />Importar catálogo
+            </Button>
+          )}
+          {erp.state === 'ACTIVE' && status?.coherent !== true && (
+            <Button
+              variant="secondary"
+              disabled={status ? !status.quiescent : false}
+              onClick={() => mutate({
+                title: `Reconciliar Mock ERP · ${erp.name}`,
+                description: 'Restaura estoque físico e recibos confirmados do Hub no Mock ERP usando fence durável. Exige quiescência (sem reservas ativas ou despachos pendentes). Reimportar catálogo nunca substitui a reconciliação.',
+                submitLabel: 'Executar reconciliação',
+                run: token => api.post(`/api/v1/erp-destinations/${erp.id}/reconcile`, {}, token),
+                done: refresh,
+              })}
+            >
+              <RefreshCcw size={16} aria-hidden="true" />Reconciliar ERP
+            </Button>
+          )}
+          <Button
+            variant="secondary"
+            disabled={erp.state === 'ACTIVE'}
+            onClick={() => mutate({
+              title: `Selecionar ERP · ${erp.name}`,
+              description: 'O servidor verificará os trabalhos pendentes antes da troca. Execuções existentes conservam seu destino, payload e orçamento de tentativas.',
+              run: token => api.post('/api/v1/erp-destinations/select', { destinationId: erp.id }, token),
+              done: refresh,
+            })}
+          >
+            {erp.state === 'ACTIVE' ? 'Destino selecionado' : 'Selecionar destino'}
+          </Button>
+        </div>
+      </div>
+
+      {status && (
+        <div className="stack-tight">
+          <p className="oh-hint">
+            Simulador em memória · Início da instância: {status.instanceStartedAt ? dateTime(status.instanceStartedAt) : 'indisponível'} · Catálogo ERP: {number(status.catalogCount)} item(ns) · Armazém: {number(status.warehouseSkuCount)} SKU(s) · Recibos: {number(status.receiptsCount)}
+          </p>
+          {status.needsReconciliation && (
+            <Alert title="Divergência detectada entre Hub e Mock ERP (ex.: após reinício em memória)" tone="warning">
+              {status.missingErpReceiptsCount > 0 ? `${status.missingErpReceiptsCount} recibo(s) ausente(s) no ERP; ` : ''}
+              {status.mismatchedSkusCount > 0 ? `${status.mismatchedSkusCount} SKU(s) com saldo divergente; ` : ''}
+              {status.unexpectedWarehouseSkusCount > 0 ? `${status.unexpectedWarehouseSkusCount} SKU(s) extras no armazém ERP. ` : ''}
+              Use <strong>Reconciliar ERP</strong> para restaurar recibos e saldos a partir do Hub — reimportar catálogo nunca atua como reposição nem restaura recibos.
+            </Alert>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -357,12 +491,14 @@ function Shop({
   refresh,
   mutate,
   inspect,
+  openImport,
 }: {
   shop: Connection;
   isPrimary: boolean;
   refresh: () => void;
   mutate: (m: Mutation) => void;
   inspect: (id: string) => void;
+  openImport: () => void;
 }) {
   const official = shop.platform === 'MERCADO_LIVRE' && shop.transportMode === 'OFFICIAL_TEST_USER';
   const oauth = useQuery<{ attempt: Attempt | null }>(official ? `/api/v1/connections/${shop.id}/oauth` : null, 5000);
@@ -432,6 +568,11 @@ function Shop({
         )}
         <div className="actions">
           {official && <Button variant="secondary" onClick={start}>{shop.status === 'NOT_CONNECTED' ? 'Autorizar loja' : 'Reconectar loja'}</Button>}
+          {shop.state === 'ACTIVE' && shop.platform === 'MERCADO_LIVRE' && shop.status === 'CONNECTED' && (
+            <Button variant="secondary" onClick={openImport}>
+              <Download size={16} aria-hidden="true" />Importar catálogo
+            </Button>
+          )}
           {shop.state === 'ACTIVE' && shop.platform === 'MERCADO_LIVRE' && (
             <Button variant="secondary" onClick={() => mutate({
               title: `Verificar · ${shop.name}`,

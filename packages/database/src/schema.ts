@@ -1,6 +1,7 @@
 import type {
-  CanonicalOrder, CanonicalOrderStatus, CatalogProvenanceSource, MarketplaceSource,
-  PrimaryReferenceKind, ProductStatus, StockAuthorityPolicy, StockMovementReason,
+  CanonicalOrder, CanonicalOrderStatus, CatalogImportItemOutcome, CatalogImportJobMode,
+  CatalogImportJobStatus, CatalogImportPlanAction, CatalogProvenanceSource, ExternalCatalogSourceKind,
+  MarketplaceSource, PrimaryReferenceKind, ProductStatus, StockAuthorityPolicy, StockMovementReason,
 } from '@omnihub/canonical-ir';
 import { sql } from 'drizzle-orm';
 import {
@@ -58,10 +59,12 @@ export const connections = pgTable('connections', {
   check('connections_credentials_state', sql`${table.credentialState} IN ('NOT_CONNECTED','CONNECTED','REAUTH_REQUIRED','ERROR') AND ${table.generation} >= 0`),
 ]);
 
-/** Chave de configuração permitida pelo operador; URLs/segredos não vêm do navegador. */
+/** Chave de configuração permitida pelo operador ou template gerenciado; URLs/segredos não vêm do navegador. */
+export type ErpProviderKind = 'OPERATOR_EXTERNAL' | 'MANAGED_MOCK_TEMPLATE';
 export const erpDestinations = pgTable('erp_destinations', {
   id: primaryId(), workspaceId: workspaceId(), configKey: varchar('config_key', { length: 120 }).notNull().unique(),
   endpointOrigin: varchar('endpoint_origin', { length: 200 }).unique(),
+  providerKind: varchar('provider_kind', { length: 30 }).$type<ErpProviderKind>().notNull().default('OPERATOR_EXTERNAL'),
   state: varchar('state', { length: 20 }).$type<'ACTIVE' | 'DISABLED'>().notNull().default('DISABLED'),
   reconcileLeaseToken: uuid('reconcile_lease_token'),
   reconcileLeaseUntil: utc('reconcile_lease_until'),
@@ -71,6 +74,7 @@ export const erpDestinations = pgTable('erp_destinations', {
   uniqueIndex('erp_destinations_scope_id').on(table.workspaceId, table.id),
   uniqueIndex('erp_destinations_one_active').on(table.workspaceId).where(sql`${table.state} = 'ACTIVE'`),
   check('erp_destinations_state', sql`${table.state} IN ('ACTIVE','DISABLED')`),
+  check('erp_destinations_provider_kind', sql`${table.providerKind} IN ('OPERATOR_EXTERNAL','MANAGED_MOCK_TEMPLATE')`),
   check('erp_destinations_endpoint', sql`(${table.state} <> 'ACTIVE' OR ${table.endpointOrigin} IS NOT NULL) AND (${table.endpointOrigin} IS NULL OR ${table.endpointOrigin} ~ '^http://(127[.]0[.]0[.]1|[a-z][a-z0-9-]*):[0-9]{1,5}$')`),
   check('erp_destinations_reconcile_lease_pair', sql`(${table.reconcileLeaseToken} IS NULL) = (${table.reconcileLeaseUntil} IS NULL)`),
   check('erp_destinations_reconcile_epoch_nonnegative', sql`${table.reconcileEpoch} >= 0`),
@@ -140,6 +144,8 @@ export const products = pgTable('products', {
   provenanceErpDestinationId: uuid('provenance_erp_destination_id'),
   provenanceExternalRef: varchar('provenance_external_ref', { length: 150 }),
   provenanceRecordedAt: utc('provenance_recorded_at').defaultNow().notNull(),
+  lastImportedRemoteRevision: varchar('last_imported_remote_revision', { length: 64 }),
+  lastImportedProductRevision: integer('last_imported_product_revision'),
   createdAt: utc('created_at').defaultNow().notNull(),
   updatedAt: utc('updated_at').defaultNow().notNull(),
 }, (table) => [
@@ -152,6 +158,7 @@ export const products = pgTable('products', {
   check('products_stock_nonnegative', sql`${table.currentStock} >= 0 AND ${table.reservedStock} >= 0 AND ${table.safetyStock} >= 0`),
   check('products_status_valid', sql`${table.status} IN ('DRAFT', 'ACTIVE', 'ARCHIVED')`),
   check('products_revision_positive', sql`${table.revision} >= 1`),
+  check('products_last_imported_revision_positive', sql`${table.lastImportedProductRevision} IS NULL OR ${table.lastImportedProductRevision} >= 1`),
   check('products_archived_at_pair', sql`(${table.status} = 'ARCHIVED' AND ${table.archivedAt} IS NOT NULL) OR (${table.status} <> 'ARCHIVED' AND ${table.archivedAt} IS NULL)`),
   check('products_provenance_valid', sql`(${table.provenanceSource} = 'HUB_MANUAL' AND ${table.provenanceConnectionId} IS NULL AND ${table.provenanceErpDestinationId} IS NULL) OR (${table.provenanceSource} = 'CONNECTION' AND ${table.provenanceConnectionId} IS NOT NULL AND ${table.provenanceErpDestinationId} IS NULL) OR (${table.provenanceSource} = 'ERP' AND ${table.provenanceErpDestinationId} IS NOT NULL AND ${table.provenanceConnectionId} IS NULL)`),
 ]);
@@ -329,4 +336,69 @@ export const workspacePreferenceEvents = pgTable('workspace_preference_events', 
 }, table => [
   index('workspace_pref_events_workspace_time_idx').on(table.workspaceId, table.createdAt),
   check('workspace_pref_events_type_valid', sql`${table.eventType} IN ('PRIMARY_SET', 'PRIMARY_CLEARED', 'PRIMARY_INVALIDATED', 'STOCK_AUTHORITY_CHANGED')`),
+]);
+
+/** Operações rastreáveis e retomáveis de importação de catálogo (separadas da fila de pedidos pipeline_jobs). */
+export const catalogImportJobs = pgTable('catalog_import_jobs', {
+  id: primaryId(),
+  workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  idempotencyKey: varchar('idempotency_key', { length: 120 }).notNull(),
+  sourceKind: varchar('source_kind', { length: 20 }).$type<ExternalCatalogSourceKind>().notNull(),
+  connectionId: uuid('connection_id'),
+  erpDestinationId: uuid('erp_destination_id'),
+  mode: varchar('mode', { length: 20 }).$type<CatalogImportJobMode>().notNull(),
+  status: varchar('status', { length: 30 }).$type<CatalogImportJobStatus>().notNull().default('RUNNING'),
+  actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+  applyInitialStock: varchar('apply_initial_stock', { length: 1 }).$type<'Y' | 'N'>().notNull().default('N'),
+  nextCursor: text('next_cursor'),
+  maxItems: integer('max_items').notNull().default(200),
+  totalDiscovered: integer('total_discovered').notNull().default(0),
+  eligibleCount: integer('eligible_count').notNull().default(0),
+  createdCount: integer('created_count').notNull().default(0),
+  linkedCount: integer('linked_count').notNull().default(0),
+  updatedCount: integer('updated_count').notNull().default(0),
+  skippedCount: integer('skipped_count').notNull().default(0),
+  conflictCount: integer('conflict_count').notNull().default(0),
+  failedCount: integer('failed_count').notNull().default(0),
+  errorCode: varchar('error_code', { length: 100 }),
+  createdAt: utc('created_at').defaultNow().notNull(),
+  updatedAt: utc('updated_at').defaultNow().notNull(),
+  finishedAt: utc('finished_at'),
+}, table => [
+  uniqueIndex('catalog_import_jobs_workspace_idempotency').on(table.workspaceId, table.idempotencyKey),
+  index('catalog_import_jobs_workspace_created_idx').on(table.workspaceId, table.createdAt),
+  foreignKey({ columns: [table.workspaceId, table.connectionId], foreignColumns: [connections.workspaceId, connections.id], name: 'catalog_import_connection_scope' }),
+  foreignKey({ columns: [table.workspaceId, table.erpDestinationId], foreignColumns: [erpDestinations.workspaceId, erpDestinations.id], name: 'catalog_import_erp_scope' }),
+  check('catalog_import_source_pair', sql`(${table.sourceKind} = 'CONNECTION' AND ${table.connectionId} IS NOT NULL AND ${table.erpDestinationId} IS NULL) OR (${table.sourceKind} = 'ERP' AND ${table.erpDestinationId} IS NOT NULL AND ${table.connectionId} IS NULL)`),
+  check('catalog_import_mode_valid', sql`${table.mode} IN ('SELECTED', 'ALL')`),
+  check('catalog_import_status_valid', sql`${table.status} IN ('RUNNING', 'COMPLETED', 'COMPLETED_WITH_ERRORS', 'FAILED')`),
+  check('catalog_import_apply_stock_valid', sql`${table.applyInitialStock} IN ('Y', 'N')`),
+  check('catalog_import_counts_nonnegative', sql`${table.maxItems} BETWEEN 1 AND 1000 AND ${table.totalDiscovered} >= 0 AND ${table.eligibleCount} >= 0 AND ${table.createdCount} >= 0 AND ${table.linkedCount} >= 0 AND ${table.updatedCount} >= 0 AND ${table.skippedCount} >= 0 AND ${table.conflictCount} >= 0 AND ${table.failedCount} >= 0`),
+]);
+
+/** Resultado persistido e idempotente por item/variação em cada job de importação de catálogo. */
+export const catalogImportJobItems = pgTable('catalog_import_job_items', {
+  id: primaryId(),
+  workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  jobId: uuid('job_id').notNull().references(() => catalogImportJobs.id, { onDelete: 'cascade' }),
+  externalItemId: varchar('external_item_id', { length: 150 }).notNull(),
+  externalVariantId: varchar('external_variant_id', { length: 100 }).notNull().default(''),
+  externalSku: varchar('external_sku', { length: 150 }),
+  resolvedSku: varchar('resolved_sku', { length: 100 }),
+  title: text('title').notNull(),
+  remoteRevision: varchar('remote_revision', { length: 64 }).notNull(),
+  plannedAction: varchar('planned_action', { length: 30 }).$type<CatalogImportPlanAction>().notNull(),
+  outcome: varchar('outcome', { length: 20 }).$type<CatalogImportItemOutcome>().notNull().default('PENDING'),
+  productId: uuid('product_id'),
+  mappingId: uuid('mapping_id'),
+  conflictCode: varchar('conflict_code', { length: 80 }),
+  message: varchar('message', { length: 240 }),
+  createdAt: utc('created_at').defaultNow().notNull(),
+  updatedAt: utc('updated_at').defaultNow().notNull(),
+}, table => [
+  uniqueIndex('catalog_import_item_unique').on(table.jobId, table.externalItemId, table.externalVariantId),
+  index('catalog_import_items_workspace_job_idx').on(table.workspaceId, table.jobId),
+  foreignKey({ columns: [table.workspaceId, table.productId], foreignColumns: [products.workspaceId, products.id], name: 'catalog_import_item_product_scope' }),
+  check('catalog_import_item_action_valid', sql`${table.plannedAction} IN ('CREATE', 'LINK_EXISTING', 'UPDATE_ALLOWED', 'SKIP_IDENTICAL', 'CONFLICT')`),
+  check('catalog_import_item_outcome_valid', sql`${table.outcome} IN ('PENDING', 'CREATED', 'LINKED', 'UPDATED', 'SKIPPED', 'CONFLICT', 'FAILED')`),
 ]);

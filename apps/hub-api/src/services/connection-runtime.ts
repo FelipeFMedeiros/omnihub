@@ -7,15 +7,23 @@ import { HubError } from '../errors';
 import { ErpDispatchService } from './erp-dispatch.service';
 import { ConnectionsService } from './connections.service';
 import type { WorkspaceContext } from './context';
-import { approvedErpOrigin } from '../config/erp-target';
+import { approvedErpOriginForDestination } from '../config/erp-target';
 import { invalidatePrimaryIfMatches } from './workspace-catalog.service';
+import type { ManagedMockErpPool } from './managed-mock-erp.service';
 
 export class ConnectionRuntime {
   private timer?: ReturnType<typeof setInterval>;
   private tick?: Promise<void>;
   private stopped = false;
-  constructor(readonly db: Database, readonly service: ConnectionsService, readonly pipelines: CompilerPipeline[], readonly targets: readonly ErpTargetBinding[]) {}
+  constructor(
+    readonly db: Database,
+    readonly service: ConnectionsService,
+    readonly pipelines: CompilerPipeline[],
+    readonly targets: readonly ErpTargetBinding[],
+    public managedMockErp?: ManagedMockErpPool,
+  ) {}
   async reconcile() {
+    await this.managedMockErp?.ensureHydrated();
     const rows = await this.db.select({ connection: connections, destination: erpDestinations }).from(connections).innerJoin(erpDestinations, and(eq(erpDestinations.workspaceId, connections.workspaceId), eq(erpDestinations.state, 'ACTIVE'))).innerJoin(workspaces, and(eq(workspaces.id, connections.workspaceId), eq(workspaces.kind, 'ACCOUNT'))).where(and(eq(connections.state, 'ACTIVE'), eq(connections.credentialState, 'CONNECTED'), eq(connections.platform, 'MERCADO_LIVRE')));
     for (const { connection, destination } of rows) {
       const target = this.targets.find(t => t.workspaceId === connection.workspaceId && t.erpDestinationId === destination.id);
@@ -51,11 +59,24 @@ export class ConnectionRuntime {
     return { ...await pipeline.enqueue({ origin: 'LOCAL_FIXTURE_TASK014_V1', connectionId: id, orderId }), origin: 'LOCAL_FIXTURE_TASK014_V1', scenario };
   }
   async erpList(context: WorkspaceContext) {
+    await this.managedMockErp?.ensureHydrated(context.workspaceId);
     const allowed = this.targets.filter(t => t.workspaceId === context.workspaceId);
     const rows = await this.db.select().from(erpDestinations).where(eq(erpDestinations.workspaceId, context.workspaceId));
-    return { data: rows.filter(row => allowed.some(t => t.erpDestinationId === row.id && t.configKey === row.configKey)).map(row => ({ id: row.id, name: row.configKey, state: row.state, contract: 'MOCK_ERP_V1' })) };
+    return {
+      data: rows
+        .filter(row => allowed.some(t => t.erpDestinationId === row.id && t.configKey === row.configKey))
+        .map(row => ({
+          id: row.id,
+          name: row.configKey,
+          state: row.state,
+          contract: 'MOCK_ERP_V1',
+          providerKind: row.providerKind,
+          inMemorySimulator: true as const,
+        })),
+    };
   }
   async selectErp(context: WorkspaceContext, id: string, actorUserId: string | null = null) {
+    await this.managedMockErp?.ensureHydrated(context.workspaceId);
     const target = this.targets.find(t => t.workspaceId === context.workspaceId && t.erpDestinationId === id);
     if (!target) throw new HubError(404, 'ERP_DESTINATION_NOT_FOUND', 'Destino ERP não permitido.');
     await this.db.transaction(async tx => {
@@ -65,7 +86,7 @@ export class ConnectionRuntime {
         reconciling: sql<boolean>`${erpDestinations.reconcileLeaseUntil} IS NOT NULL AND ${erpDestinations.reconcileLeaseUntil} > now()`,
       }).from(erpDestinations).where(eq(erpDestinations.workspaceId, context.workspaceId)).for('update');
       if (allDestinations.some(d => d.reconciling)) throw new HubError(409, 'ERP_WORK_IN_PROGRESS', 'Destino ERP em reconciliação ativa; aguarde a conclusão.');
-      const row = allDestinations.find(d => d.destination.id === id && d.destination.configKey === target.configKey && d.destination.endpointOrigin === approvedErpOrigin(target.url))?.destination;
+      const row = allDestinations.find(d => d.destination.id === id && d.destination.configKey === target.configKey && d.destination.endpointOrigin === approvedErpOriginForDestination(target.url, d.destination.providerKind))?.destination;
       if (!row) throw new HubError(404, 'ERP_DESTINATION_NOT_FOUND', 'Destino ERP não permitido.');
       if (row.state === 'ACTIVE') return;
       const [activeReservation] = await tx.select({ id: products.id }).from(products).where(and(eq(products.workspaceId, context.workspaceId), gt(products.reservedStock, 0))).limit(1);
