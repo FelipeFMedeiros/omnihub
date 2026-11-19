@@ -16,6 +16,13 @@ a seleção; foco e estado selecionado são visíveis. Consumidores/testes que
 dependiam de `<select>` devem usar os radios, sem duplicar o controle.
 História: `fundamentos-tema--interativo`.
 
+`AppShell` coloca a marca no topo da sidebar e o seletor de tema na parte
+inferior, acima do contexto da conta. No desktop a sidebar ocupa a coluna
+inteira, sem uma topbar sobre ela; no celular a topbar mantém marca e botão
+do menu, e o tema fica dentro do drawer. A altura de viewport e a rolagem do
+conteúdo continuam configuradas pelo dashboard. `AppHeader` isolado preserva
+seu seletor padrão e aceita `className` opcional.
+
 `AppShell.sidebarFooter?: ReactNode` leva o mesmo conteúdo ao rodapé lateral
 e ao menu móvel, sem dependências de conta/HTTP. Exemplo interativo:
 `navegacao--rodape`. `Dialog`/`Drawer` aceitam `onCloseAutoFocus` para aberturas

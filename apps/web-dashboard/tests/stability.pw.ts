@@ -87,21 +87,29 @@ test('background polling preserves an open metric popup and does not shift the g
   release!(); await expect(page.getByRole('button', { name: 'Atualizar', exact: true })).toBeEnabled(); await expect(popup).toBeVisible();
 });
 
-test('sidebar and header stay visible while only the content scrolls; navigation resets content scroll', async ({ page }) => {
+test('full-height sidebar keeps branding and theme above the account; mobile menu preserves theming', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 720 }); await harness(page);
   await page.goto('/overview'); await expect(orders(page)).toHaveText('5');
-  const sidebar = page.locator('.oh-app-sidebar'), header = page.locator('.oh-app-header'), main = page.locator('#oh-main-content');
-  const before = { sidebar: await sidebar.boundingBox(), header: await header.boundingBox() };
+  const sidebar = page.locator('.oh-app-sidebar'), brand = sidebar.locator('.oh-sidebar-brand'), main = page.locator('#oh-main-content');
+  const before = { sidebar: await sidebar.boundingBox(), brand: await brand.boundingBox() };
+  expect(before.sidebar?.y).toBe(0);
+  expect(before.sidebar?.height).toBe(720);
+  await expect(page.getByText('Central de operações', { exact: true })).toHaveCount(0);
+  await expect(sidebar.getByRole('group', { name: 'Tema da interface' })).toBeVisible();
   await main.evaluate(el => el.scrollTo(0, el.scrollHeight));
   await expect.poll(() => main.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
-  expect(await sidebar.boundingBox()).toEqual(before.sidebar); expect(await header.boundingBox()).toEqual(before.header);
+  expect(await sidebar.boundingBox()).toEqual(before.sidebar); expect(await brand.boundingBox()).toEqual(before.brand);
   await expect(sidebar.getByRole('button', { name: 'Sair', exact: true })).toBeVisible();
   await sidebar.getByRole('button', { name: 'Conexões', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Conexões', exact: true })).toBeVisible();
   await expect.poll(() => main.evaluate(el => el.scrollTop)).toBe(0);
   await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('.oh-app-mobile-header')).toBeVisible();
+  await expect(page.locator('.oh-app-mobile-header').getByRole('group', { name: 'Tema da interface' })).toHaveCount(0);
   await page.getByRole('button', { name: 'Abrir navegação' }).click();
   await expect(page.getByRole('dialog', { name: 'Menu', exact: true }).getByRole('button', { name: 'Sair', exact: true })).toBeVisible();
+  await page.getByRole('dialog', { name: 'Menu', exact: true }).getByRole('radio', { name: 'Escuro', exact: true }).check();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
