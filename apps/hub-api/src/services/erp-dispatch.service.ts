@@ -1,5 +1,5 @@
 import { requireDestination, type WorkspaceContext } from './context';
-import { approvedErpOrigin } from '../config/erp-target';
+import { approvedErpOriginForDestination } from '../config/erp-target';
 import { canonicalOrders, erpAttempts, erpDispatches, inventoryLedger, products, type Database, type JsonValue } from '@omnihub/database';
 import { and, asc, eq, inArray, lt, or, sql } from 'drizzle-orm';
 import { decodeLegacyErpOrder } from '@omnihub/marketplace-adapters';
@@ -15,7 +15,7 @@ export class ErpDispatchService {
   private scope() { return and(eq(erpDispatches.workspaceId, this.context.workspaceId), eq(erpDispatches.erpDestinationId, this.context.erpDestinationId)); }
   async dispatch(orderId: string): Promise<void> {
     const destination = await requireDestination(this.db, this.context, this.context.erpDestinationId);
-    if (destination.configKey !== this.options.configKey || destination.endpointOrigin !== approvedErpOrigin(this.options.url)) throw new HubError(409, 'ERP_DESTINATION_CONFIG_MISMATCH', 'Transporte não corresponde ao destino fixado.');
+    if (destination.configKey !== this.options.configKey || destination.endpointOrigin !== approvedErpOriginForDestination(this.options.url, destination.providerKind)) throw new HubError(409, 'ERP_DESTINATION_CONFIG_MISMATCH', 'Transporte não corresponde ao destino fixado.');
     const claimed = await inTransaction(this.db, async tx => {
       await requireDestination(tx, this.context, this.context.erpDestinationId);
       const [order] = await tx.select().from(canonicalOrders).where(and(eq(canonicalOrders.workspaceId, this.context.workspaceId), eq(canonicalOrders.id, orderId))).for('update');

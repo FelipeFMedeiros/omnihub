@@ -7,19 +7,21 @@ import { requireTestDatabaseUrl } from '@omnihub/database/testing';
 import { eq, inArray } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import { fileURLToPath } from 'node:url';
+import { managedMockErpOrigin } from '../src/config/erp-target';
 
 export const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 
 /** Conexões independentes e commits reais; cleanup restrito aos UUIDs criados pelo teste. */
 let nextErpPort = 34000;
-export function databaseFixture() {
+export function databaseFixture(providerKind: 'OPERATOR_EXTERNAL' | 'MANAGED_MOCK_TEMPLATE' = 'OPERATOR_EXTERNAL') {
   let connection: ReturnType<typeof createDatabase>;
   const ownerId = Bun.randomUUIDv7(), workspaceId = Bun.randomUUIDv7(), connectionId = Bun.randomUUIDv7(), erpDestinationId = Bun.randomUUIDv7();
   const officialId = Bun.randomUUIDv7();
   const context = { workspaceId, connectionId: null, erpDestinationId };
   const workerContext: WorkerContext = { workspaceId, connectionId, erpDestinationId, source: 'MERCADO_LIVRE', transportMode: 'LOCAL_FIXTURE' };
   const officialContext: WorkerContext = { ...workerContext, connectionId: officialId, transportMode: 'OFFICIAL_TEST_USER' };
-  const configKey = `fixture-${erpDestinationId}`, erpUrl = `http://127.0.0.1:${nextErpPort++}`;
+  const configKey = `fixture-${erpDestinationId}`;
+  const erpUrl = providerKind === 'MANAGED_MOCK_TEMPLATE' ? managedMockErpOrigin(workspaceId) : `http://127.0.0.1:${nextErpPort++}`;
   const productIds = new Set<string>();
   const orderIds = new Set<string>();
   const jobIds = new Set<string>();
@@ -34,7 +36,7 @@ export function databaseFixture() {
       { id: connectionId, workspaceId, platform: 'MERCADO_LIVRE', transportMode: 'LOCAL_FIXTURE', state: 'ACTIVE', name: 'Fixture local', externalAccountId: `fixture-${connectionId}` },
       { id: officialId, workspaceId, platform: 'MERCADO_LIVRE', transportMode: 'OFFICIAL_TEST_USER', state: 'ACTIVE', name: 'Fixture official', externalAccountId: `fixture-${officialId}` },
     ]);
-    await connection.db.insert(erpDestinations).values({ id: erpDestinationId, workspaceId, configKey, endpointOrigin: erpUrl, state: 'ACTIVE' });
+    await connection.db.insert(erpDestinations).values({ id: erpDestinationId, workspaceId, configKey, endpointOrigin: erpUrl, providerKind, state: 'ACTIVE' });
   });
   afterEach(async () => {
     if (!connection) return;

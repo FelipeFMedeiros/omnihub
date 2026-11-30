@@ -5,6 +5,7 @@ import { and, eq } from 'drizzle-orm';
 import legacy from '../../../packages/marketplace-adapters/tests/fixtures/meli-order-legacy.json';
 import { createMockErp } from '../../mock-erp/src/app';
 import { createApp } from '../src/app';
+import { managedMockErpOrigin } from '../src/config/erp-target';
 import { CompilerPipeline } from '../src/pipeline/compiler-pipeline';
 import { ErpDispatchService } from '../src/services/erp-dispatch.service';
 import { OrderIngestionService } from '../src/services/order-ingestion.service';
@@ -13,6 +14,43 @@ import type { OperationsService } from '../src/services/operations.service';
 import { databaseFixture, testDatabaseUrl } from './helpers';
 
 const token = 'local-admin-test-'.repeat(3), secret = 'local-webhook-test-'.repeat(3);
+describe.skipIf(!testDatabaseUrl)('despacho para Mock ERP gerenciado', () => {
+  const fixture = databaseFixture('MANAGED_MOCK_TEMPLATE');
+
+  test('despacha ao Mock ERP gerenciado vinculado sem exigir origem externa aprovada', async () => {
+    const product = await fixture.product(10);
+    const order = fixture.order([{ sku: product.sku, quantity: 2 }]);
+    await new OrderIngestionService(fixture.db, fixture.context).ingest(order, { fixture: true });
+    await fixture.db.insert(erpDispatches).values(fixture.dispatchValues(order));
+    const erp = createMockErp({
+      adminToken: token,
+      webhookSecret: secret,
+      hubWebhookUrl: 'http://localhost/api/webhooks/erp-stock',
+      warehouse: new Map([[product.sku, 10]]),
+      chaos: { minMs: 0, maxMs: 0, failureRate: 0, sequence: [] },
+    });
+    const options = {
+      url: fixture.erpUrl,
+      configKey: fixture.configKey,
+      adminToken: token,
+      transport: async (request: Request) => erp.handle(request),
+    };
+    const wrongDestination = new ErpDispatchService(fixture.db, fixture.workerContext, {
+      ...options,
+      url: managedMockErpOrigin(Bun.randomUUIDv7()),
+    });
+    await expect(wrongDestination.dispatch(order.id)).rejects.toMatchObject({ code: 'ERP_DESTINATION_CONFIG_MISMATCH' });
+    await new ErpDispatchService(fixture.db, fixture.workerContext, options).dispatch(order.id);
+
+    const [dispatch] = await fixture.db.select().from(erpDispatches).where(eq(erpDispatches.orderId, order.id));
+    const [invoiced] = await fixture.db.select().from(canonicalOrders).where(eq(canonicalOrders.id, order.id));
+    const [stock] = await fixture.db.select().from(products).where(eq(products.id, product.id));
+    expect(dispatch).toMatchObject({ state: 'CONFIRMED', attempts: 1 });
+    expect(invoiced?.status).toBe('INVOICED');
+    expect(stock).toMatchObject({ currentStock: 8, reservedStock: 0 });
+  });
+});
+
 describe.skipIf(!testDatabaseUrl)('pipeline integrado com PostgreSQL isolado e transporte Mercado Livre simulado', () => {
   const fixture = databaseFixture();
   async function setup(sequence: (200|503)[] = [], stock = 5) {

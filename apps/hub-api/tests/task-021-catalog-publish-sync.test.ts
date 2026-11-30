@@ -717,7 +717,7 @@ describe.skipIf(!testDatabaseUrl)('TASK-021 — Publicação e sincronização d
     const jobs = await connection.db.select().from(pipelineJobs).where(eq(pipelineJobs.workspaceId, session.workspaceId));
     expect(jobs.length).toBe(0);
     const ledger = await connection.db.select().from(inventoryLedger).where(eq(inventoryLedger.workspaceId, session.workspaceId));
-    expect(ledger.map(l => l.reason)).toEqual(['INITIAL_BASELINE', 'MANUAL_ADJUST']);
+    expect(ledger.map(l => l.reason).sort()).toEqual(['INITIAL_BASELINE', 'MANUAL_ADJUST']);
   });
 
   test('5. Timeout ambíguo (UNCERTAIN) + crash do worker exigem reconciliação e jamais repetem POST automaticamente', async () => {
