@@ -3,19 +3,18 @@ project: ominihub
 type: agent-guide
 status: active
 created_at: "2026-10-27"
-updated_at: "2026-11-19"
+updated_at: "2026-11-29"
 ---
 
 # Orientações para agentes — Omnihub
 
 ## Projeto e fontes de verdade
 
-Hub de integração omnichannel estruturado no padrão Hub-and-Spoke com Representação Intermediária (IR) inspirada em compiladores. O sistema recebe notificações de marketplaces (Mercado Livre, Shopee e Amazon), normaliza para o modelo canônico, reserva estoque atomicamente contra overselling, despacha para o Mock ERP. A TASK-007/ARIMA foi cancelada pelo autor em 18/11/2026 e não integra a entrega da PoC.
+Hub de integração omnichannel estruturado no padrão Hub-and-Spoke com Representação Intermediária (IR) inspirada em compiladores. A PoC recebe notificações do Mercado Livre, normaliza para o modelo canônico, reserva estoque atomicamente contra overselling e despacha para o Mock ERP. Amazon, Shopee e ARIMA ficaram para trabalhos futuros. A TASK-007 foi cancelada em 18/11/2026.
 
-- Repositório: `C:/Users/Felipe/Documents/Codes/Repositories/omnihub`.
-- Cofre Obsidian: `C:/vault-agents/projects/ominihub/`.
-- Leia o `README.md` do cofre, a spec do fluxo e a tarefa antes de implementar. As specs descrevem a arquitetura alvo da PoC; tarefas em `todo` são trabalho não executado.
-- Diretrizes compartilhadas: `C:/vault-agents/shared/arch-guidelines.md` e `C:/vault-agents/shared/agent-prompts.md`.
+- Para um clone independente, comece pelo [README](README.md) e pela [arquitetura da PoC](docs/arquitetura-e-validacao.md).
+- No ambiente do mantenedor, quando o cofre Obsidian estiver disponível em `C:/vault-agents/projects/ominihub/`, leia seu README, a spec do fluxo e a tarefa antes de implementar. As specs descrevem a arquitetura alvo da PoC e tarefas em `todo` são trabalho não executado.
+- As diretrizes compartilhadas do mantenedor ficam em `C:/vault-agents/shared/arch-guidelines.md` e `C:/vault-agents/shared/agent-prompts.md`.
 - Confira `git status --short` antes de editar. Preserve alterações locais e arquivos não rastreados; não reverta trabalho preexistente.
 - Verifique contratos no código quando documentação e implementação divergirem. Atualize a spec correspondente junto com mudanças de comportamento.
 
@@ -56,12 +55,12 @@ Bun 1.4+, TypeScript 5.9, Elysia 1.4, schemas `t`/TypeBox, Drizzle ORM 0.45 e Po
 - Proibido executar chamadas HTTP externas (`mock-erp` ou atualização de estoque nos spokes) dentro de `db.transaction`. Comite no PostgreSQL antes de iniciar o despacho.
 - Webhooks (`/api/webhooks/:marketplace`): valide assinaturas criptográficas (`HMAC-SHA256` na Shopee, `SigV4` na Amazon) com `crypto.timingSafeEqual` sobre o corpo bruto antes do parser. Nunca exija Cloudflare Turnstile em rotas de webhook M2M.
 - Mercado Livre: não presuma HMAC de outro canal. O aviso `orders_v2` contém uma referência de recurso; valide app/vendedor e caminho, consulte o pedido no host oficial com OAuth e confira os vínculos dos recursos antes de normalizar. O parser da TASK-003 não autentica a origem do aviso nem constitui um handler HTTP; recebimento, deduplicação e processamento assíncrono entram na TASK-004. Contratos e limites em `packages/marketplace-adapters/README.md` e na spec `mercado-livre-primeira-integracao` do cofre.
-- TASK-004: OAuth, webhook e worker compartilham o Hub na porta 3000. Use `bun run setup:local` e `bun run dev:mock`; `meli:authorize`/`meli:smoke` usam o Hub ativo, único escritor dos tokens do vendedor. `pipeline_jobs` distingue `LOCAL_FIXTURE` de `OFFICIAL_TEST_USER`; um worker não pode consumir o outro modo. Despacho ERP tem orçamento persistente de três tentativas. Faturamento reduz físico/reservado juntos e registra `FULFILLMENT` com delta disponível zero; não repetir `SALE`. IDs sintéticos do seed ficam desabilitados. Leituras administrativas usam token local até TASK-005; nunca incluir PII nos snapshots do navegador. Guia: `docs/integrations/task-004.md`.
+- OAuth, webhook e worker compartilham o Hub na porta 3000. O fluxo de bancada está no [guia de execução](docs/execucao-local.md). `pipeline_jobs` distingue `LOCAL_FIXTURE` de `OFFICIAL_TEST_USER` e um worker não pode consumir o outro modo. Despacho ERP tem orçamento persistente de três tentativas. Faturamento reduz físico/reservado juntos e registra `FULFILLMENT` com delta disponível zero; não repetir `SALE`. IDs sintéticos do seed ficam desabilitados. Nunca incluir PII nos snapshots do navegador.
 - Mock ERP (`apps/mock-erp`, porta 3002): emula latência ($250\text{ ms}$–$600\text{ ms}$) e $5\%$ de erro `503`. O `ErpDispatchService` deve aplicar retry com exponential backoff + jitter (até 3 tentativas) mantendo a reserva ativa.
 
 ## GESTÃO CENTRALIZADA — ESTADO E PLANEJAMENTO (19/11/2026)
 
-- Spec normativa: `C:/vault-agents/projects/ominihub/specs/gestao-centralizada-catalogo-estoque-pedidos.md`. TASK-019 entrega cadastro/edição/arquivamento, linha de base e ajuste auditados, referência principal e política do físico pelo painel. TASK-020 entrega importação selecionada/em lote de Mercado Livre e Mock ERP gerenciado, com prévia, idempotência e retomada. TASK-021/022 seguem planejadas para publicação remota e pedidos consolidados.
+- Spec do cofre: `specs/gestao-centralizada-catalogo-estoque-pedidos.md`. TASK-019 entrega cadastro/edição/arquivamento, linha de base e ajuste auditados, referência principal e política do físico pelo painel. TASK-020 entrega importação selecionada/em lote de Mercado Livre e Mock ERP gerenciado, com prévia, idempotência e retomada. TASK-021 implementa publicação e sincronização conforme o destino. A lista consolidada de pedidos da TASK-022 segue planejada.
 - Importação ALL usa etapas limitadas: `BATCH_LIMIT_REACHED` mantém o job retomável; preservar itens PENDING, cursor, filtro e tamanho de página. Retomar relê FAILED/PENDING antes de continuar páginas e não reaplica saldo inicial. Só concluir quando não houver páginas/pendências/falhas; catálogo não cria vendas nem publica anúncios.
 - Mock ERP gerenciado é dedicado por negócio e mantém catálogo/armazém/recibos em memória. Reiniciar o Hub reinicia essas instâncias; a interface oferece reconciliação explícita. Não recriar app/ERP desnecessariamente durante revisão de código nem presumir persistência corporativa.
 - Fluxo alvo do lojista: conectar → escolher referência principal → importar selecionados/todos ou cadastrar no Hub → vincular/publicar nos destinos escolhidos → gerir estoque e pedidos pelo painel.
@@ -91,6 +90,6 @@ Testes de carga em `tests/stress/`. O microsserviço Python/ARIMA da TASK-007 sa
 - Mantenha segredos fora do Git e do cofre. Documente placeholders em `.env.example` e `README.md`, nunca copie `.env` real.
 - Testes que truncam tabelas ou manipulam saldos de concorrência exigem `TEST_DATABASE_URL` isolada, distinta de `DATABASE_URL`, contendo `test` ou `verify` no nome do banco.
 - Para código alterado, execute `bun run typecheck` e `bun test` antes de concluir; valide migrations Drizzle quando alterar `schema.ts`.
-- Registre tarefa, arquivos alterados e resultados reais de verificação em `C:/vault-agents/projects/ominihub/logs/`. Informe claramente verificações não executadas.
+- Registre tarefa, arquivos alterados e resultados reais de verificação em `logs/` do cofre, quando disponível. Informe claramente verificações não executadas.
 - Ciclo de vida de tarefas: ao iniciar uma tarefa, mova o arquivo de `tasks/todo/` para `tasks/in-progress/` e defina `status: "in-progress"`; ao concluir testes e logs, mova-o para `tasks/done/` com `status: "done"`.
 - Cancelamento explícito pelo autor é preservado em `tasks/cancelled/`, com `status: "cancelled"`, motivo e data; não marcar como concluído nem reativar sem nova decisão. TASK-007 está nessa condição.

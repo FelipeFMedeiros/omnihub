@@ -4,7 +4,7 @@ Fundação visual do Omnihub: tokens, componentes React e catálogo Storybook.
 React 19, Tailwind CSS 4, Lucide e primitivas Radix. A biblioteca é privada ao
 monorepo e exporta TypeScript fonte para o bundler consumidor.
 
-## Refinamento TASK017 (aprovado pelo QA)
+## Comportamento dos componentes
 
 `Popover` também aceita `align="start" | "center" | "end"` (padrão `center`),
 com contenção nas bordas da tela. O overview usa `start` para manter detalhes
@@ -35,9 +35,8 @@ também deve impedir fechamento por `onOpenChange` enquanto necessário.
 o padrão 3 é compatível com consumidores existentes. Movimento reduzido cobre
 transições e spinners. Nenhum token de cor foi adicionado nesta rodada.
 
-`UI_TEST_OUTPUT` pode apontar a um diretório absoluto para separar os relatórios
-da rodada atual das evidências históricas. Guia conectado:
-[TASK016/017](../../docs/integrations/task-016-017.md).
+`UI_TEST_OUTPUT` pode apontar a um diretório absoluto para separar os relatórios.
+Veja como os componentes são usados no [painel web](../../apps/web-dashboard/README.md).
 
 ## Abrir e validar
 
@@ -190,4 +189,3 @@ as ações usam variantes com contraste adequado.
 
 Inter latin 400/500/600 vem de `@fontsource/inter`, servida localmente. A licença
 SIL Open Font License está em [licenses/Inter-OFL.txt](licenses/Inter-OFL.txt).
-As diretrizes de produto ficam em [docs/design-system/plan.md](../../docs/design-system/plan.md).
