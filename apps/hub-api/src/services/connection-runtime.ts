@@ -21,6 +21,7 @@ export class ConnectionRuntime {
     readonly pipelines: CompilerPipeline[],
     readonly targets: readonly ErpTargetBinding[],
     public managedMockErp?: ManagedMockErpPool,
+    public catalogSync?: { runOnce(): Promise<boolean> },
   ) {}
   async reconcile() {
     await this.managedMockErp?.ensureHydrated();
@@ -43,7 +44,11 @@ export class ConnectionRuntime {
     this.stopped = false;
     if (!this.timer) this.timer = setInterval(() => {
       if (this.tick || this.stopped) return;
-      this.tick = (async () => { await this.reconcile(); for (const pipeline of this.pipelines) { try { await pipeline.runOnce(); } catch { /* Inactive bindings remain for history, never execute. */ } } })()
+      this.tick = (async () => {
+        await this.reconcile();
+        for (const pipeline of this.pipelines) { try { await pipeline.runOnce(); } catch { /* Inactive bindings remain for history, never execute. */ } }
+        try { await this.catalogSync?.runOnce(); } catch { /* Outbox errors are recorded per operation. */ }
+      })()
         .catch(() => console.error(JSON.stringify({ event: 'connection_runtime_failed' }))).finally(() => { this.tick = undefined; });
     }, 500);
   }

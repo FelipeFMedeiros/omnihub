@@ -133,6 +133,7 @@ export const inventoryRoutes = (
     'listInventory' | 'getLedger' | 'getProductById' | 'getProductBySku' | 'createProduct' | 'updateProduct' | 'adjustPhysicalStock' | 'archiveProduct' | 'restoreProduct'
   >,
   actorId: (request: Request) => string | null = () => null,
+  onProductMutated?: (request: Request, productId: string) => Promise<void>,
 ) => new Elysia({ prefix: '/api/v1/inventory' })
   .onTransform(({ request, body }) => {
     if (!['POST', 'PATCH'].includes(request.method)) return;
@@ -188,7 +189,10 @@ export const inventoryRoutes = (
     detail: { tags: ['Inventory'], security: readSecurity, summary: 'Consultar produto canônico por ID' },
   })
   .patch('/items/:id', async ({ params, body, request }) => {
-    const updated = await inventory(request).updateProduct(params.id, body);
+    const updated = await inventory(request).updateProduct(params.id, body, actorId(request));
+    if (onProductMutated) {
+      try { await onProductMutated(request, updated.id); } catch { /* Falha externa nunca reverte edição canônica. */ }
+    }
     return serializeProduct(updated);
   }, {
     params: t.Object({ id: uuid }),
@@ -198,6 +202,9 @@ export const inventoryRoutes = (
   })
   .post('/items/:id/stock-adjustments', async ({ params, body, request, status }) => {
     const result = await inventory(request).adjustPhysicalStock(params.id, body, actorId(request));
+    if (!result.idempotent && onProductMutated) {
+      try { await onProductMutated(request, result.product.id); } catch { /* Falha externa nunca reverte ajuste canônico. */ }
+    }
     return status(result.idempotent ? 200 : 201, {
       product: serializeProduct(result.product),
       movement: { ...result.movement, timestamp: result.movement.timestamp.toISOString() },

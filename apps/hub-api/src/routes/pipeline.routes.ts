@@ -109,6 +109,36 @@ export function pipelineRoutes(db: Database, runtime: PipelineRuntime, scope: (r
     },{body:t.Optional(t.Object({externalOrderId:t.Optional(t.String({pattern:'^[1-9][0-9]{0,99}$'}))})),response:{200:t.Object({ok:t.Boolean(),marketplace:t.String(),mode:t.String(),checkedAt:t.String(),identityMatches:t.Boolean(),testUserVerified:t.Boolean(),operations:t.Array(t.String()),orderRead:t.Boolean(),canonicalParsingVerified:t.Boolean()})},detail:{tags:['OAuth'],security:[{sessionCookie:[],csrfHeader:[],turnstileHeader:[]},{bearerAuth:[],workspaceTarget:[]}]}})
     .post('/api/webhooks/meli', async ({ request }) => {
       const raw = parseJson(await rawBody(request));
+      // Correlaciona e suprime eco de notificação `topic=items` gerada pela própria escrita do Hub (evita loop e nunca cria pipeline_jobs/ERP_SYNC).
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        !Array.isArray(raw) &&
+        (raw as Record<string, unknown>).topic === 'items' &&
+        typeof (raw as Record<string, unknown>).resource === 'string' &&
+        runtime.catalogSync &&
+        runtime.connectionRuntime?.service.store
+      ) {
+        const obj = raw as Record<string, unknown>;
+        const itemMatch = /^\/items\/(MLB[0-9]+)$/.exec(String(obj.resource));
+        const appId = obj.application_id !== undefined && obj.application_id !== null ? String(obj.application_id) : '';
+        const sellerId = obj.user_id !== undefined && obj.user_id !== null ? String(obj.user_id) : '';
+        if (itemMatch && appId === runtime.connectionRuntime.service.store.settings.clientId && /^[1-9][0-9]*$/.test(sellerId)) {
+          const [matchedConn] = await db.select().from(connectionTable).where(and(
+            eq(connectionTable.platform, 'MERCADO_LIVRE'),
+            eq(connectionTable.transportMode, 'OFFICIAL_TEST_USER'),
+            eq(connectionTable.externalAccountId, sellerId),
+            eq(connectionTable.state, 'ACTIVE'),
+            eq(connectionTable.credentialState, 'CONNECTED'),
+          )).limit(1);
+          if (matchedConn) {
+            const echo = await runtime.catalogSync.checkInboundEchoSuppression(matchedConn.workspaceId, matchedConn.id, itemMatch[1]!);
+            if (echo.suppressed && echo.correlationId) {
+              return { accepted: true, processingId: echo.correlationId };
+            }
+          }
+        }
+      }
       const activeBindings = runtime.connectionRuntime ? await db.select({ connectionId: connectionTable.id, erpDestinationId: erpDestinations.id }).from(connectionTable).innerJoin(erpDestinations, and(eq(erpDestinations.workspaceId, connectionTable.workspaceId), eq(erpDestinations.state, 'ACTIVE'))).where(and(eq(connectionTable.state, 'ACTIVE'), eq(connectionTable.credentialState, 'CONNECTED'))) : undefined;
       const matches = (runtime.pipelines ?? []).filter(pipeline => {
         if (runtime.connectionRuntime && pipeline.transportMode !== 'OFFICIAL_TEST_USER') return false;

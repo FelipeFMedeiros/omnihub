@@ -19,6 +19,8 @@ import { authRoutes } from './routes/auth.routes';
 import { connectionRoutes } from './routes/connections.routes';
 import { workspaceRoutes } from './routes/workspace.routes';
 import { catalogImportRoutes } from './routes/catalog-import.routes';
+import { catalogSyncRoutes } from './routes/catalog-sync.routes';
+import { CatalogSyncService } from './services/catalog-sync.service';
 import { ManagedMockErpPool } from './services/managed-mock-erp.service';
 import type { AuthenticatedSession } from './plugins/auth';
 import type { StaticSite } from './static-site';
@@ -56,6 +58,12 @@ export function createApp({ db, corsOrigins = ['http://localhost:5173'], runtime
   if (effectiveRuntime.connectionRuntime && !effectiveRuntime.connectionRuntime.managedMockErp) {
     effectiveRuntime.connectionRuntime.managedMockErp = effectiveRuntime.managedMockErp;
   }
+  if (!effectiveRuntime.catalogSync) {
+    effectiveRuntime.catalogSync = new CatalogSyncService(db, effectiveRuntime);
+  }
+  if (effectiveRuntime.connectionRuntime && !effectiveRuntime.connectionRuntime.catalogSync) {
+    effectiveRuntime.connectionRuntime.catalogSync = effectiveRuntime.catalogSync;
+  }
   if (!effectiveRuntime.connectionRuntime) for (const pipeline of effectiveRuntime.pipelines ?? []) pipeline.publishStock = async skus => {
     await Promise.all((effectiveRuntime.pipelines ?? []).filter(p => p.context.workspaceId === pipeline.context.workspaceId && p.transportMode === pipeline.transportMode).map(p => p.syncStock(skus)));
   };
@@ -92,7 +100,7 @@ export function createApp({ db, corsOrigins = ['http://localhost:5173'], runtime
       if (/^\/api\/v1(?:\/|$)/.test(path)) {
         let scope: WorkspaceContext;
         if (request.headers.has('authorization')) {
-          if (/^\/api\/v1\/(connections|erp-destinations|workspace|catalog-import)(?:\/|$)/.test(path)) throw new HubError(401, 'SESSION_REQUIRED', 'Use uma sessão autenticada.');
+          if (/^\/api\/v1\/(connections|erp-destinations|workspace|catalog-import|catalog-sync)(?:\/|$)/.test(path)) throw new HubError(401, 'SESSION_REQUIRED', 'Use uma sessão autenticada.');
           requireOperator(request, runtime?.adminToken ?? '');
           const workspaceId = request.headers.get('x-workspace-id') ?? '';
           if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(workspaceId)) throw new HubError(422, 'OPERATOR_WORKSPACE_REQUIRED', 'Informe alvo explícito de manutenção.');
@@ -134,11 +142,16 @@ export function createApp({ db, corsOrigins = ['http://localhost:5173'], runtime
         503: t.Object({ error: t.Object({ code: t.Literal('DATABASE_UNAVAILABLE'), message: t.String() }) }),
       }, detail: { tags: ['Health'], summary: 'Verificar conectividade com PostgreSQL' },
     })
-    .use(inventoryRoutes(request => new InventoryService(db, context(request)), request => sessions.get(request)?.account.user.id ?? null))
+    .use(inventoryRoutes(
+      request => new InventoryService(db, context(request)),
+      request => sessions.get(request)?.account.user.id ?? null,
+      async (request, productId) => { await effectiveRuntime.catalogSync?.drainProductOperations(context(request), productId); },
+    ))
     .use(auth && verifier ? authRoutes(auth, verifier) : new Elysia())
     .use(connectionRoutes(db, effectiveRuntime, context, session))
     .use(workspaceRoutes(db, context, session))
     .use(catalogImportRoutes(db, effectiveRuntime, context, session))
+    .use(catalogSyncRoutes(db, effectiveRuntime, context, session))
     .use(pipelineRoutes(db, effectiveRuntime, context))
     .all('*', ({ request }) => staticSite ? staticSite(request) : new Response(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'Rota não encontrada.' } }), { status: 404, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } }), { detail: { hide: true } });
 

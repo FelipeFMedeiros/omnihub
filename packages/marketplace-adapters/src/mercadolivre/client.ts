@@ -276,6 +276,33 @@ export interface MeliTestItemActivationResult {
   readonly before: MeliItemInspection;
   readonly after: MeliItemInspection;
 }
+export interface MeliListingUpdateInput {
+  readonly externalVariantId?: string;
+  readonly title?: string;
+  readonly priceCents?: number;
+  readonly description?: string | null;
+  readonly imageUrl?: string | null;
+  readonly targetStatus?: 'active' | 'paused';
+  readonly expectedRemoteRevision?: string | null;
+  readonly forceOverwrite?: boolean;
+}
+export type MeliListingUpdateResult =
+  | {
+      readonly outcome: 'CONFLICT';
+      readonly itemId: string;
+      readonly externalVariantId: string;
+      readonly currentRemoteRevision: string;
+      readonly currentItem: ExternalCatalogItem;
+    }
+  | {
+      readonly outcome: 'APPLIED';
+      readonly itemId: string;
+      readonly externalVariantId: string;
+      readonly externalStatus: ExternalCatalogItem['externalStatus'];
+      readonly remoteRevision: string;
+      readonly appliedFields: readonly string[];
+      readonly warnings: readonly string[];
+    };
 export interface MeliOrderEndpointProbeResult {
   readonly logicalEndpoint: MeliLogicalEndpoint;
   readonly called: boolean;
@@ -438,11 +465,13 @@ export function resolveMeliLogicalEndpoint(path: string): MeliLogicalEndpoint {
   if (pathname === '/items') return '/items';
   if (pathname === '/items/bulk') return '/items/bulk';
   if (pathname === '/items/validate') return '/items/validate';
+  if (/^\/items\/MLB[0-9]+\/description$/.test(pathname)) return '/items/:id/description';
   if (/^\/items\/MLB[0-9]+\/variations\/[1-9][0-9]*$/.test(pathname)) return '/items/:id/variations/:variationId';
   if (/^\/items\/MLB[0-9]+$/.test(pathname)) return '/items/:id';
   if (/^\/user-products\/MLBU[0-9]+\/stock\/type\/selling_address$/.test(pathname)) return '/user-products/:id/stock/type/selling_address';
   if (/^\/user-products\/MLBU[0-9]+\/stock$/.test(pathname)) return '/user-products/:id/stock';
   if (/^\/user-products\/MLBU[0-9]+$/.test(pathname)) return '/user-products/:id';
+  if (/^\/user-products-families\/[1-9][0-9]*$/.test(pathname)) return '/user-products-families/:id';
   if (pathname === '/sites/MLB/domain_discovery/search') return '/sites/MLB/domain_discovery/search';
   if (/^\/categories\/MLB[0-9]+\/attributes$/.test(pathname)) return '/categories/:id/attributes';
   if (/^\/categories\/MLB[0-9]+$/.test(pathname)) return '/categories/:id';
@@ -482,16 +511,33 @@ export function extractMeliErrorDiagnostics(
 
   const raw = body as Record<string, unknown>;
   const externalError = safeIdentifier(raw.error, 80);
+  const descriptiveErrorText =
+    !isAuthStatus && !externalError && typeof raw.error === 'string' && raw.error.trim().length > 0
+      ? sanitizeMeliDiagnosticText(raw.error)
+      : undefined;
   const blockedBy = safeIdentifier(raw.blocked_by, 80);
   const externalCode = safeIdentifier(raw.code, 80) ?? blockedBy;
-  const externalMessage = isAuthStatus
-    ? authFallbackMessage
-    : typeof raw.message === 'string' && raw.message.trim().length > 0
+  const rawMessageText =
+    !isAuthStatus && typeof raw.message === 'string' && raw.message.trim().length > 0
       ? sanitizeMeliDiagnosticText(raw.message)
       : undefined;
+  const externalMessage = isAuthStatus
+    ? authFallbackMessage
+    : rawMessageText && descriptiveErrorText && descriptiveErrorText !== rawMessageText
+      ? sanitizeMeliDiagnosticText(`${rawMessageText}: ${descriptiveErrorText}`)
+      : rawMessageText ?? descriptiveErrorText;
 
   const rawCauses = Array.isArray(raw.cause) ? raw.cause.slice(0, 25) : [];
   const causes: AdapterErrorCauseItem[] = [];
+  if (!Array.isArray(raw.cause) && typeof raw.cause === 'number' && Number.isSafeInteger(raw.cause) && raw.cause >= 0) {
+    causes.push({
+      type: 'error',
+      causeId: raw.cause,
+      code: `cause_${raw.cause}`,
+      references: [],
+      ...(descriptiveErrorText ? { message: descriptiveErrorText } : {}),
+    });
+  }
   for (const entry of rawCauses) {
     if (typeof entry === 'string') {
       const code = safeIdentifier(entry, 100);
@@ -961,6 +1007,7 @@ export function evaluateMeliPublishReadiness(
   };
 }
 export interface MeliClientOptions {
+  readonly allowRestrictedOrderData?: boolean;
   readonly clientId: string;
   readonly clientSecret: string;
   readonly expectedSellerId?: string;
@@ -1639,6 +1686,11 @@ export class MeliClient {
     }
     const useFamilyName = input.titleMode === 'family_name' || (input.titleMode !== 'classic' && capabilities.userProductSeller);
     const hasShippingOverrides = input.shippingMode !== undefined || input.localPickUp !== undefined || input.freeShipping !== undefined;
+    const trimmedSku = input.expectedSku?.trim();
+    const mergedAttributes: MeliTestItemAttributeInput[] = [...(input.attributes ?? [])];
+    if (trimmedSku && !mergedAttributes.some(a => a.id === 'SELLER_SKU')) {
+      mergedAttributes.push({ id: 'SELLER_SKU', value_name: trimmedSku });
+    }
     const body: Record<string, unknown> = {
       ...(useFamilyName ? { family_name: input.title.trim() } : { title: input.title.trim() }),
       category_id: input.categoryId,
@@ -1648,8 +1700,9 @@ export class MeliClient {
       buying_mode: 'buy_it_now',
       condition: input.condition ?? 'new',
       listing_type_id: input.listingTypeId ?? 'gold_special',
+      ...(trimmedSku ? { seller_custom_field: trimmedSku } : {}),
       ...(input.pictureUrls?.length ? { pictures: input.pictureUrls.map(source => ({ source: source.trim() })) } : {}),
-      ...(input.attributes?.length ? { attributes: input.attributes } : {}),
+      ...(mergedAttributes.length ? { attributes: mergedAttributes } : {}),
       ...(input.saleTerms?.length ? { sale_terms: input.saleTerms } : {}),
       ...(hasShippingOverrides ? {
         shipping: {
@@ -1993,7 +2046,7 @@ export class MeliClient {
       }
     }
 
-    if (shipmentError || billingInfoError) {
+    if (shipmentError || (billingInfoError && (!this.#options.allowRestrictedOrderData || billingInfoError.httpStatus !== 403))) {
       const enrichmentDiagnostics: MeliOrderEnrichmentDiagnostics = {
         ...(shipmentError ? { shipmentError } : {}),
         ...(billingInfoError ? { billingInfoError } : {}),
@@ -2025,6 +2078,9 @@ export class MeliClient {
       order,
       ...(shipment === undefined ? {} : { shipment }),
       ...(billingInfo === undefined ? {} : { billingInfo }),
+      ...(this.#options.allowRestrictedOrderData ? { personalDataPolicy: 'ALLOW_RESTRICTED' as const,
+        ...(billingInfoError ? { enrichmentDiagnostics: { billingInfoError } } : {}),
+      } : {}),
     };
   }
 
@@ -2407,6 +2463,216 @@ export class MeliClient {
     }
     const { items, itemErrors } = await this.#fetchCatalogItemsForIdentity(itemIds, identity);
     return { sellerId: identity.id, items, itemErrors };
+  }
+
+  /** Consulta anúncios não encerrados do vendedor de teste que possuam exatamente o SKU informado (via /items/bulk oficial). */
+  async findCatalogItemsBySku(sku: string, options: { readonly maxPages?: number } = {}): Promise<readonly ExternalCatalogItem[]> {
+    const trimmed = sku.trim();
+    if (!trimmed || trimmed.length > 150) {
+      throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Informe um SKU válido para busca no Mercado Livre.');
+    }
+    const maxPages = Math.min(Math.max(options.maxPages ?? 3, 1), 10);
+    const matches: ExternalCatalogItem[] = [];
+    let offset = 0;
+    for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+      const page = await this.listCatalogPage({ limit: 50, offset });
+      for (const item of page.items) {
+        if (item.externalStatus === 'CLOSED') continue;
+        if (item.externalSku === trimmed) {
+          matches.push(item);
+        }
+      }
+      if (matches.length > 0 || !page.paging.hasMore || page.items.length === 0) break;
+      offset += page.paging.limit;
+    }
+    return matches;
+  }
+
+  /**
+   * Atualiza subconjunto validado de campos de catálogo em um anúncio existente do vendedor de teste esperado.
+   * Detecta conflito externo comparando remoteRevision antes do PUT; nunca força ativação em anúncios bloqueados/em revisão.
+   * Sem retry cego de escrita.
+   */
+  async updateListingFields(itemId: string, input: MeliListingUpdateInput): Promise<MeliListingUpdateResult> {
+    if (!/^MLB[0-9]+$/.test(itemId)) {
+      throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Identificador de anúncio MLB inválido.');
+    }
+    const variantId = input.externalVariantId?.trim() ?? '';
+    if (variantId && !/^[1-9][0-9]*$/.test(variantId)) {
+      throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Identificador de variação MLB inválido.');
+    }
+    const identity = await this.#getSellerIdentityWithAccountStatus();
+    if (!this.#options.expectedSellerId || identity.id !== this.#options.expectedSellerId || !identity.isTestUser || identity.siteId !== 'MLB') {
+      throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Atualização de anúncio habilitada somente para vendedor de teste MLB esperado.', 403);
+    }
+
+    const rawBefore = await this.#get(`/items/${itemId}`);
+    const normalizedBeforeList = normalizeMeliRawItemToCatalogItems(rawBefore, identity.id);
+    const currentItem = normalizedBeforeList.find(i => i.externalVariantId === variantId) ?? (variantId === '' ? normalizedBeforeList[0] : undefined);
+    if (!currentItem) {
+      throw new AdapterError('ADAPTER_RESOURCE_MISMATCH', 'Variação ou anúncio não encontrado na conta do vendedor.', 404);
+    }
+
+    if (
+      input.expectedRemoteRevision &&
+      !input.forceOverwrite &&
+      currentItem.remoteRevision !== input.expectedRemoteRevision
+    ) {
+      return {
+        outcome: 'CONFLICT',
+        itemId,
+        externalVariantId: variantId,
+        currentRemoteRevision: currentItem.remoteRevision,
+        currentItem,
+      };
+    }
+
+    const rawObj = rawBefore as Record<string, unknown>;
+    const soldQuantity = typeof rawObj.sold_quantity === 'number' && Number.isInteger(rawObj.sold_quantity) ? rawObj.sold_quantity : 0;
+    const rawTags = Array.isArray(rawObj.tags) ? rawObj.tags.filter((t): t is string => typeof t === 'string') : [];
+    const isUserProductListing =
+      rawTags.includes('user_product_listing') ||
+      (typeof rawObj.user_product_id === 'string' && rawObj.user_product_id.trim().length > 0) ||
+      (typeof rawObj.family_name === 'string' && rawObj.family_name.trim().length > 0);
+    const rawFamilyId =
+      typeof rawObj.family_id === 'number' && Number.isSafeInteger(rawObj.family_id) && rawObj.family_id > 0
+        ? String(rawObj.family_id)
+        : typeof rawObj.family_id === 'string' && /^[1-9][0-9]*$/.test(rawObj.family_id.trim())
+          ? rawObj.family_id.trim()
+          : null;
+    const currentFamilyName =
+      typeof rawObj.family_name === 'string' && rawObj.family_name.trim().length > 0
+        ? rawObj.family_name.trim()
+        : currentItem.title;
+    const currentStatus = typeof rawObj.status === 'string' ? rawObj.status.toLowerCase() : 'unknown';
+
+    const putBody: Record<string, unknown> = {};
+    let familyNameUpdate: string | null = null;
+    const appliedFields: string[] = [];
+    const warnings: string[] = [];
+
+    if (input.title !== undefined && input.title.trim()) {
+      const nextTitle = input.title.trim();
+      if (soldQuantity > 0) {
+        warnings.push('TITLE_LOCKED_BY_SALES');
+      } else if (isUserProductListing) {
+        if (nextTitle !== currentFamilyName && nextTitle !== currentItem.title) {
+          if (rawFamilyId) {
+            // Modelo oficial User Products (2026): family_name é atualizado via PUT /user-products-families/{family_id}
+            // e nunca enviado dentro de PUT /items/{item_id} (que rejeita com 400 BODY_INVALID_FIELDS / cause 374).
+            familyNameUpdate = nextTitle;
+          } else {
+            putBody.family_name = nextTitle;
+            appliedFields.push('title');
+          }
+        }
+      } else if (nextTitle !== currentItem.title) {
+        putBody.title = nextTitle;
+        appliedFields.push('title');
+      }
+    }
+
+    if (input.priceCents !== undefined) {
+      if (!Number.isInteger(input.priceCents) || input.priceCents <= 0) {
+        throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'Preço em centavos deve ser inteiro positivo para atualizar o Mercado Livre.');
+      }
+      if (input.priceCents !== currentItem.priceCents) {
+        const priceDecimal = Number((input.priceCents / 100).toFixed(2));
+        if (variantId) {
+          putBody.variations = [{ id: Number(variantId), price: priceDecimal }];
+        } else {
+          putBody.price = priceDecimal;
+        }
+        appliedFields.push('basePriceCents');
+      }
+    }
+
+    if (input.imageUrl !== undefined && input.imageUrl !== null && input.imageUrl.trim()) {
+      const trimmedUrl = input.imageUrl.trim();
+      let parsed: URL;
+      try { parsed = new URL(trimmedUrl); } catch { throw new AdapterError('ADAPTER_INVALID_PAYLOAD', 'URL de imagem inválida.'); }
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.hash) {
+        warnings.push('IMAGE_URL_REQUIRES_HTTPS');
+      } else if (trimmedUrl !== currentItem.imageUrl) {
+        putBody.pictures = [{ source: trimmedUrl }];
+        appliedFields.push('imageUrl');
+      }
+    }
+
+    if (input.targetStatus !== undefined && input.targetStatus !== currentStatus) {
+      if (currentStatus === 'under_review' || currentStatus === 'closed' || currentStatus === 'inactive') {
+        warnings.push(`STATUS_TRANSITION_BLOCKED_${currentStatus.toUpperCase()}`);
+      } else {
+        putBody.status = input.targetStatus;
+        appliedFields.push('status');
+      }
+    }
+
+    let token = this.#tokens;
+    if (!token || token.expiresAt <= this.#now() + 30000) token = await this.#refresh();
+
+    if (Object.keys(putBody).length > 0) {
+      const putResult = await this.#request(`/items/${itemId}`, token.accessToken, undefined, putBody, 'PUT', undefined, false);
+      if (putResult.status < 200 || putResult.status >= 300) throw this.#httpError(putResult);
+    }
+
+    if (familyNameUpdate && rawFamilyId) {
+      const familyPut = await this.#request(
+        `/user-products-families/${rawFamilyId}`,
+        token.accessToken,
+        undefined,
+        { family_name: familyNameUpdate },
+        'PUT',
+        undefined,
+        false,
+      );
+      if (familyPut.status < 200 || familyPut.status >= 300) throw this.#httpError(familyPut);
+      appliedFields.push('title');
+    }
+
+    if (input.description !== undefined && input.description !== null && input.description.trim()) {
+      const descBody = { plain_text: input.description.trim() };
+      const descPut = await this.#request(`/items/${itemId}/description?api_version=2`, token.accessToken, undefined, descBody, 'PUT', undefined, false);
+      if (descPut.status === 404) {
+        const descPost = await this.#request(`/items/${itemId}/description`, token.accessToken, undefined, descBody, 'POST', undefined, false);
+        if (descPost.status < 200 || descPost.status >= 300) throw this.#httpError(descPost);
+      } else if (descPut.status < 200 || descPut.status >= 300) {
+        throw this.#httpError(descPut);
+      }
+      appliedFields.push('description');
+    }
+
+    const didMutateItem = Object.keys(putBody).length > 0 || Boolean(familyNameUpdate);
+    let rawAfter = didMutateItem ? await this.#get(`/items/${itemId}`) : rawBefore;
+    if (familyNameUpdate) {
+      const expectedNorm = familyNameUpdate.toLocaleLowerCase('pt-BR');
+      const isReplicated = (raw: unknown): boolean => {
+        const obj = raw as Record<string, unknown>;
+        return typeof obj.family_name === 'string' && obj.family_name.trim().toLocaleLowerCase('pt-BR') === expectedNorm;
+      };
+      if (!isReplicated(rawAfter)) {
+        for (const delayMs of [400, 600, 800]) {
+          await Bun.sleep(delayMs);
+          rawAfter = await this.#get(`/items/${itemId}`);
+          if (isReplicated(rawAfter)) break;
+        }
+        if (!isReplicated(rawAfter)) {
+          warnings.push('FAMILY_TITLE_REPLICATING_ASYNC');
+        }
+      }
+    }
+    const afterList = normalizeMeliRawItemToCatalogItems(rawAfter, identity.id);
+    const afterItem = afterList.find(i => i.externalVariantId === variantId) ?? afterList[0] ?? currentItem;
+
+    return {
+      outcome: 'APPLIED',
+      itemId,
+      externalVariantId: variantId,
+      externalStatus: afterItem.externalStatus,
+      remoteRevision: afterItem.remoteRevision,
+      appliedFields,
+      warnings,
+    };
   }
 
   async loadOrderNotification(raw: unknown): Promise<MeliOrderInput> {

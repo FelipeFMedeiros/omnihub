@@ -1,5 +1,13 @@
 # Adaptadores do Omnihub — TASK-003
 
+## Dados restritos e entrega combinada — 20/11/2026
+
+O runtime oficial de conexões habilita explicitamente `allowRestrictedOrderData`; o cliente/custódio estrito permanece padrão. O enriquecimento de faturamento com HTTP 403 preserva o diagnóstico e pode produzir documento nulo com motivo `ACCESS_DENIED`; e-mail ausente é nulo com `NOT_PROVIDED`. Isso não libera acesso a PII. Outros erros, inclusive autenticação, shipment inacessível e billing 404, continuam bloqueantes. O parser só aceita ausência de endereço como `{kind:'ARRANGED', reason:'NO_SHIPPING'}` quando o pedido indica `no_shipping` sem shipping ID, sob essa política. A política estrita continua exigindo os dados completos.
+
+IR valida a coerência entre nulos e motivos. Emissor/Mock ERP aceitam `modalidade_entrega='COMBINADA'` com CEP/UF nulos e documento nulo com justificativa. Payloads completos antigos não recebem campos novos, preservando hash/idempotência. Esse processamento não é NF-e nem garante compatibilidade de um ERP empresarial. Fixtures locais não devem ser rotuladas como compras oficiais.
+
+Campanha reproduzível de operador: `bun apps/hub-api/scripts/tcc-campaign.ts --execute-local-campaign` com ambiente privado configurado. Cria negócio próprio, não trunca tabelas e não escreve marketplace externo. Executa 40 pedidos e nove submissões extras de duplicata/rejeição, HTTP em processo para Mock ERP com quatro falhas 503 determinísticas, e preserva relatórios em `TCC_CAMPAIGN_OUTPUT`. Credenciais geradas ficam no relatório privado, nunca no Git/cofre. Não executar em produção comercial.
+
 Esta entrega contém a interface `SpokeAdapter`, schemas de leitura e o primeiro
 parser Mercado Livre → `CanonicalOrder`. O cliente HTTP e o helper OAuth são
 independentes do MCP. Amazon e Shopee pertencem às TASK-011/012; fila, ingestão HTTP,

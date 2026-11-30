@@ -6,6 +6,7 @@ import { CredentialCipher } from './credential-cipher';
 import type { WorkspaceContext } from './context';
 
 export interface ConnectionSettings {
+  allowRestrictedOrderData?: boolean;
   clientId: string; clientSecret: string; redirectUri: string; publicHubUrl: string; returnUrl: string;
   transport?: (request: Request) => Promise<Response>;
 }
@@ -51,7 +52,7 @@ export class ConnectionCredentialStore {
           eq(connections.id, id), eq(connections.workspaceId, context.workspaceId), eq(connections.state, 'ACTIVE'), eq(connections.generation, connection.generation), owned(), sql`${credentials.leaseUntil} > now()`));
         if (!active) throw reauth();
       };
-      const client = new MeliClient({ clientId: this.settings.clientId, clientSecret: this.settings.clientSecret, expectedSellerId: connection.externalAccountId!, initialTokens: initial,
+      const client = new MeliClient({ clientId: this.settings.clientId, clientSecret: this.settings.clientSecret, expectedSellerId: connection.externalAccountId!, initialTokens: initial, allowRestrictedOrderData: this.settings.allowRestrictedOrderData === true,
         transport: async request => { await assertActive(); return (this.settings.transport ?? fetch)(request); },
         beforeRefresh: async () => {
           await assertActive();

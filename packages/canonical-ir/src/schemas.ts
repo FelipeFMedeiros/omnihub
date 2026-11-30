@@ -59,9 +59,13 @@ export const CanonicalOrderItemSchema = Type.Object({
 
 export const CanonicalCustomerSchema = Type.Object({
   externalCustomerId: Type.String({ minLength: 1, maxLength: 100 }),
-  documentNumber: Type.Union([digits(11), digits(14)]),
+  documentNumber: Type.Union([digits(11), digits(14), Type.Null()]),
   name: Type.String({ minLength: 2, maxLength: 200 }),
-  email: Type.String({ maxLength: 254, pattern: '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$' }),
+  email: Type.Union([Type.String({ maxLength: 254, pattern: '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$' }), Type.Null()]),
+  unavailableData: Type.Optional(Type.Object({
+    documentNumber: Type.Optional(Type.Union([Type.Literal('NOT_PROVIDED'), Type.Literal('ACCESS_DENIED')])),
+    email: Type.Optional(Type.Union([Type.Literal('NOT_PROVIDED'), Type.Literal('ACCESS_DENIED')])),
+  }, strict)),
   phone: Type.Optional(Type.String({ maxLength: 30 })),
 }, strict);
 
@@ -83,7 +87,7 @@ export const CanonicalOrderSchema = Type.Object({
   status: CanonicalOrderStatusSchema,
   totalAmountCents: cents(),
   customer: CanonicalCustomerSchema,
-  shippingAddress: CanonicalShippingAddressSchema,
+  shippingAddress: Type.Union([CanonicalShippingAddressSchema, Type.Object({ kind: Type.Literal('ARRANGED'), reason: Type.Literal('NO_SHIPPING') }, strict)]),
   items: Type.Array(CanonicalOrderItemSchema, { minItems: 1 }),
 }, strict);
 

@@ -33,7 +33,7 @@ describe('parser Mercado Livre puro', () => {
     expect(isCanonicalOrder(result)).toBe(true);
     expect(result.customer.documentNumber).toBe('12345678901');
     expect(result.items[0]?.sku).toBe('SKU-VARIACAO');
-    expect(result.shippingAddress.number).toBe('100');
+    expect('number' in result.shippingAddress && result.shippingAddress.number).toBe('100');
   });
   test('normaliza CNPJ e arredonda valores na borda', () => {
     const order = structuredClone(legacy);

@@ -46,10 +46,22 @@ const labels: Record<string, string> = {
   REFERENCE_RANGE: 'Faixa de referência',
   MANAGED_MOCK_TEMPLATE: 'Mock ERP isolado (gerenciado)',
   OPERATOR_EXTERNAL: 'ERP dedicado (operador)',
+  APPLIED: 'Aplicado',
+  REQUIRES_DATA: 'Requer dados',
+  UNSUPPORTED: 'Não suportado',
+  UNCERTAIN: 'Resultado incerto',
+  SUPERSEDED: 'Superada',
+  UNLINKED: 'Não vinculado',
+  PUBLISH_NEW: 'Publicar novo',
+  UPDATE_CATALOG: 'Atualizar cadastro',
+  SYNC_STOCK: 'Sincronizar saldo',
+  RECONCILE_UNCERTAIN: 'Reconciliar na origem',
+  SANDBOX_NOT_IMPLEMENTED: 'Amazon sandbox (TASK-011)',
+  SIMULATION_NOT_IMPLEMENTED: 'Shopee simulada (TASK-012)',
 };
 export const label = (value: string | null | undefined) => value ? labels[value] ?? value : 'Sem registro';
 export function Badge({ value, children, tone: forcedTone }: { value: string | null | undefined; children?: ReactNode; tone?: Tone }) {
-  const tone: Tone = forcedTone ?? (['CONFIRMED', 'CONNECTED', 'AVAILABLE', 'SUCCEEDED', 'COMPLETED', 'CONSUMED', 'CREATE', 'CREATED', 'LINK_EXISTING', 'LINKED', 'UPDATE_ALLOWED', 'UPDATED'].includes(value ?? '') ? 'success' : ['FAILED', 'ERROR', 'UNAVAILABLE', 'EXHAUSTED', 'CONFLICT'].includes(value ?? '') ? 'danger' : ['ACTIVE', 'DRAFT', 'QUEUED', 'PROCESSING', 'REAUTH_REQUIRED', 'PENDING', 'EXPIRED', 'RUNNING', 'COMPLETED_WITH_ERRORS', 'PAUSED', 'UNDER_REVIEW'].includes(value ?? '') ? 'warning' : 'neutral');
+  const tone: Tone = forcedTone ?? (['CONFIRMED', 'CONNECTED', 'AVAILABLE', 'SUCCEEDED', 'COMPLETED', 'CONSUMED', 'CREATE', 'CREATED', 'LINK_EXISTING', 'LINKED', 'UPDATE_ALLOWED', 'UPDATED', 'APPLIED'].includes(value ?? '') ? 'success' : ['FAILED', 'ERROR', 'UNAVAILABLE', 'EXHAUSTED', 'CONFLICT'].includes(value ?? '') ? 'danger' : ['ACTIVE', 'DRAFT', 'QUEUED', 'PROCESSING', 'REAUTH_REQUIRED', 'PENDING', 'EXPIRED', 'RUNNING', 'COMPLETED_WITH_ERRORS', 'PAUSED', 'UNDER_REVIEW', 'REQUIRES_DATA', 'UNCERTAIN'].includes(value ?? '') ? 'warning' : 'neutral');
   return <StatusBadge tone={tone}>{children ?? label(value)}</StatusBadge>;
 }
 export function PageTitle({ eyebrow, title, description, children }: { eyebrow: string; title: string; description: string; children?: ReactNode }) {

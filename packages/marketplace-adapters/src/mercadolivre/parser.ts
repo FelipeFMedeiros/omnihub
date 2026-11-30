@@ -19,6 +19,8 @@ export interface MeliOrderEnrichmentDiagnostics {
   readonly billingInfoError?: AdapterErrorDiagnostics;
 }
 export interface MeliOrderInput {
+  /** Explicit server policy; nulls preserve unavailable PII, never fabricated defaults. */
+  readonly personalDataPolicy?: 'ALLOW_RESTRICTED';
   readonly order: unknown;
   readonly shipment?: unknown;
   readonly billingInfo?: unknown;
@@ -312,11 +314,13 @@ export function parseMeliOrderToCanonical(input: MeliOrderInput, context: MeliPa
     buildOrderEnrichmentDiagnostics(order, shipment, billing, profile, input.enrichmentDiagnostics, msg);
 
   const address = shipment?.destination.shipping_address ?? order.shipping?.receiver_address ?? undefined;
-  if (!address) {
+  const restricted = input.personalDataPolicy === 'ALLOW_RESTRICTED';
+  const arranged = restricted && !address && !order.shipping?.id && order.tags?.includes('no_shipping');
+  if (!address && !arranged) {
     const addrMsg = 'Endereço de entrega não disponível para a IR atual.';
     throw new AdapterError('ADAPTER_ENRICHMENT_REQUIRED', addrMsg, 422, makeDiagnostics(addrMsg));
   }
-  if (address.country && address.country.id !== 'BR') throw new AdapterError('ADAPTER_UNSUPPORTED_ORDER', 'Endereço fora do recorte brasileiro.');
+  if (address?.country && address.country.id !== 'BR') throw new AdapterError('ADAPTER_UNSUPPORTED_ORDER', 'Endereço fora do recorte brasileiro.');
   const billingDoc = billing?.buyer.billing_info.identification;
   const profileDoc = profile?.identification;
   const orderDoc = order.buyer.billing_info;
@@ -327,8 +331,8 @@ export function parseMeliOrderToCanonical(input: MeliOrderInput, context: MeliPa
       : { type: orderDoc?.doc_type ?? undefined, number: orderDoc?.doc_number ?? undefined };
   const documentType = docPair.type ?? billingDoc?.type ?? profileDoc?.type ?? orderDoc?.doc_type;
   if (documentType && !['CPF', 'CNPJ'].includes(documentType)) throw new AdapterError('ADAPTER_UNSUPPORTED_ORDER', 'Documento sem representação no recorte brasileiro.');
-  const documentNumber = required(docPair.number, makeDiagnostics).replace(/\D/g, '');
-  if ((documentType === 'CPF' && documentNumber.length !== 11) || (documentType === 'CNPJ' && documentNumber.length !== 14)) {
+  const documentNumber = restricted && !isPresentUnmasked(docPair.number) ? null : required(docPair.number, makeDiagnostics).replace(/\D/g, '');
+  if (documentNumber !== null && ((documentType === 'CPF' && documentNumber.length !== 11) || (documentType === 'CNPJ' && documentNumber.length !== 14))) {
     throw new AdapterError('IR_SEMANTIC_VALIDATION_ERROR', 'Documento incompatível com o tipo informado.');
   }
 
@@ -353,15 +357,21 @@ export function parseMeliOrderToCanonical(input: MeliOrderInput, context: MeliPa
     ? [billingName.name, billingName.last_name].filter(Boolean).join(' ').trim()
     : [profile?.first_name ?? order.buyer.first_name, profile?.last_name ?? order.buyer.last_name].filter(Boolean).join(' ').trim();
   const buyerPhone = profile?.phone ?? order.buyer.phone;
+  const rawEmail = profile?.email ?? order.buyer.email;
+  const email = restricted && !isPresentUnmasked(rawEmail) ? null : required(rawEmail, makeDiagnostics);
   const phone = shipment?.destination.receiver_phone?.trim() || (buyerPhone?.number ? `${buyerPhone.area_code ?? ''}${buyerPhone.number}`.trim() : undefined);
   const canonical: CanonicalOrder = {
     id: context.canonicalOrderId, source: 'MERCADO_LIVRE', externalOrderId: externalId(order.id),
     createdAt: createdAt(order.date_created), status, totalAmountCents: cents(order.total_amount),
     customer: {
       externalCustomerId: buyerId, documentNumber, name: required(name, makeDiagnostics),
-      email: required(profile?.email ?? order.buyer.email, makeDiagnostics), ...(phone ? { phone } : {}),
+      email, ...(phone ? { phone } : {}),
+      ...(documentNumber === null || email === null ? { unavailableData: {
+        ...(documentNumber === null ? { documentNumber: input.enrichmentDiagnostics?.billingInfoError?.httpStatus === 403 ? 'ACCESS_DENIED' as const : 'NOT_PROVIDED' as const } : {}),
+        ...(email === null ? { email: 'NOT_PROVIDED' as const } : {}),
+      } } : {}),
     },
-    shippingAddress: {
+    shippingAddress: !address ? { kind: 'ARRANGED', reason: 'NO_SHIPPING' } : {
       street: required(address.street_name, makeDiagnostics), number: required(address.street_number == null ? undefined : String(address.street_number), makeDiagnostics),
       neighborhood: required(address.neighborhood?.name, makeDiagnostics), city: required(address.city?.name, makeDiagnostics),
       state: required(address.state?.id, makeDiagnostics).replace(/^BR-/i, '').toUpperCase(), postalCode: required(address.zip_code, makeDiagnostics).replace(/\D/g, ''),

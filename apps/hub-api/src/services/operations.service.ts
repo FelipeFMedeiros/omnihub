@@ -1,5 +1,5 @@
 import { requireConnection, requireDestination, requireWorkspace, type WorkspaceContext } from './context';
-import { canonicalOrders, connections, erpAttempts, erpDispatches, pipelineJobs, products, spokeMappings, type Database } from '@omnihub/database';
+import { canonicalOrders, catalogDestinationConfigs, connections, erpAttempts, erpDispatches, pipelineJobs, products, spokeMappings, type Database } from '@omnihub/database';
 import { extractPersistedJobDiagnostics, inspectCanonicalSnapshot, inspectErpSnapshot, inspectRawSnapshot, inspectTransformations, validateSpokeMapping } from '@omnihub/marketplace-adapters';
 import { createHash } from 'node:crypto';
 import { and, asc, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
@@ -144,6 +144,14 @@ export class OperationsService {
         updatedAt: sql`now()`,
       }).where(and(eq(spokeMappings.workspaceId, this.context.workspaceId), eq(spokeMappings.id, mappingId))).returning();
       if (!updated) throw new HubError(404, 'SPOKE_MAPPING_NOT_FOUND', 'Vínculo não encontrado.');
+      await tx.update(catalogDestinationConfigs).set({
+        autoSyncStock: syncEnabled,
+        updatedAt: sql`now()`,
+      }).where(and(
+        eq(catalogDestinationConfigs.workspaceId, this.context.workspaceId),
+        eq(catalogDestinationConfigs.productId, mapping.productId),
+        eq(catalogDestinationConfigs.connectionId, mapping.connectionId),
+      ));
       return { id: updated.id, syncEnabled: updated.syncEnabled, updatedAt: updated.updatedAt.toISOString() };
     });
   }

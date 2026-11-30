@@ -1,13 +1,35 @@
 import { Elysia, t } from 'elysia';
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { decodeLegacyErpOrder, hashLegacyErpOrder, LegacyErpOrderSchema, signInternalBody, type LegacyErpOrderPayload } from '@omnihub/marketplace-adapters';
+
+export function computeMockErpCatalogRevision(item: {
+  readonly sku: string;
+  readonly title: string;
+  readonly description: string | null;
+  readonly imageUrl: string | null;
+  readonly basePriceCents: number;
+  readonly status: 'ACTIVE' | 'INACTIVE';
+  readonly variantGroup: string | null;
+  readonly variantLabel: string | null;
+}): string {
+  return createHash('sha256').update(JSON.stringify({
+    sku: item.sku,
+    title: item.title,
+    description: item.description,
+    imageUrl: item.imageUrl,
+    basePriceCents: item.basePriceCents,
+    status: item.status,
+    variantGroup: item.variantGroup,
+    variantLabel: item.variantLabel,
+  })).digest('hex');
+}
 
 export interface ChaosConfig { minMs: number; maxMs: number; failureRate: number; sequence: (200 | 503)[] }
 export interface MockErpReceiptSummary {
   readonly codigoPedido: string;
   readonly protocoloErp: string;
   readonly origemCanal: string;
-  readonly ufEntrega: string;
+  readonly ufEntrega: string | null;
   readonly valorTotal: number;
   readonly itens: readonly { codigo_sku: string; quantidade: number; preco_unitario: number }[];
   readonly confirmedAt: string;
@@ -24,6 +46,9 @@ export interface MockErpCatalogItem {
   readonly variantLabel: string | null;
   readonly revision: number;
   readonly updatedAt: string;
+  readonly lastHubRevision?: number | null;
+  readonly lastIdempotencyKey?: string | null;
+  readonly hubAvailableMirror?: number | null;
 }
 export type MockErpTransport = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 export interface MockErpOptions {
@@ -194,6 +219,117 @@ export function createMockErp(options: MockErpOptions) {
         status: t.Optional(t.Union([t.Literal('ACTIVE'), t.Literal('INACTIVE')])),
       }, { additionalProperties: false }),
     })
+    .get('/api/v1/erp/catalog/:sku', ({ params, status }) => {
+      const sku = decodeURIComponent(params.sku).trim();
+      const existing = catalog.get(sku);
+      if (!existing) {
+        return status(404, { error: { code: 'ERP_CATALOG_ITEM_NOT_FOUND', message: 'Item nao encontrado no catalogo do Mock ERP.' } });
+      }
+      return {
+        ...existing,
+        remoteRevision: computeMockErpCatalogRevision(existing),
+        warehouseStock: warehouse.get(sku) ?? 0,
+        instanceStartedAt,
+        mode: 'in_memory_simulator' as const,
+      };
+    }, {
+      params: t.Object({ sku: t.String({ minLength: 1, maxLength: 120 }) }),
+    })
+    .put('/api/v1/erp/catalog/:sku', ({ params, body, status }) => {
+      const sku = decodeURIComponent(params.sku).trim();
+      const title = body.title.trim();
+      if (!sku || sku.length > 100 || /\s/.test(sku) || !title || title.length > 500) {
+        return status(422, { error: { code: 'INVALID_ERP_CATALOG_ITEM', message: 'SKU ou titulo invalido no catalogo do Mock ERP.' } });
+      }
+      let imageUrl: string | null = null;
+      if (body.imageUrl != null && body.imageUrl.trim()) {
+        try {
+          const parsed = new URL(body.imageUrl.trim());
+          if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+            return status(422, { error: { code: 'INVALID_ERP_CATALOG_ITEM', message: 'URL de imagem invalida.' } });
+          }
+          imageUrl = parsed.href;
+        } catch {
+          return status(422, { error: { code: 'INVALID_ERP_CATALOG_ITEM', message: 'URL de imagem invalida.' } });
+        }
+      }
+
+      const existing = catalog.get(sku);
+      if (existing && existing.lastIdempotencyKey === body.idempotencyKey) {
+        return status(200, {
+          ...existing,
+          remoteRevision: computeMockErpCatalogRevision(existing),
+          warehouseStock: warehouse.get(sku) ?? 0,
+          idempotent: true,
+        });
+      }
+      if (existing && existing.lastHubRevision != null && body.hubRevision < existing.lastHubRevision) {
+        return status(409, {
+          error: {
+            code: 'STALE_HUB_REVISION',
+            message: `Revisao do Hub (${body.hubRevision}) e anterior a ultima aplicada no Mock ERP (${existing.lastHubRevision}).`,
+          },
+        });
+      }
+      if (existing && body.expectedRemoteRevision && !body.forceOverwrite) {
+        const currentRemoteRevision = computeMockErpCatalogRevision(existing);
+        if (currentRemoteRevision !== body.expectedRemoteRevision) {
+          return status(409, {
+            error: {
+              code: 'ERP_REMOTE_CONFLICT',
+              message: 'O cadastro no Mock ERP foi alterado externamente desde a ultima sincronizacao.',
+            },
+            currentRemoteRevision,
+            currentItem: {
+              ...existing,
+              warehouseStock: warehouse.get(sku) ?? 0,
+            },
+          });
+        }
+      }
+
+      // Endpoint dedicado de catalogo: nunca altera o saldo fisico warehouse nem emite callback /api/webhooks/erp-stock (ERP_SYNC).
+      const now = new Date().toISOString();
+      const item: MockErpCatalogItem = {
+        id: existing?.id ?? `ERP-${sku}`,
+        sku,
+        title,
+        description: body.description?.trim() ? body.description.trim() : null,
+        imageUrl,
+        basePriceCents: body.basePriceCents,
+        status: body.status ?? 'ACTIVE',
+        variantGroup: body.variantGroup?.trim() ? body.variantGroup.trim() : null,
+        variantLabel: body.variantLabel?.trim() ? body.variantLabel.trim() : null,
+        revision: (existing?.revision ?? 0) + 1,
+        updatedAt: now,
+        lastHubRevision: body.hubRevision,
+        lastIdempotencyKey: body.idempotencyKey,
+        hubAvailableMirror: body.availableStockMirror ?? existing?.hubAvailableMirror ?? null,
+      };
+      catalog.set(sku, item);
+      return status(existing ? 200 : 201, {
+        ...item,
+        remoteRevision: computeMockErpCatalogRevision(item),
+        warehouseStock: warehouse.get(sku) ?? 0,
+        idempotent: false,
+      });
+    }, {
+      params: t.Object({ sku: t.String({ minLength: 1, maxLength: 120 }) }),
+      body: t.Object({
+        idempotencyKey: t.String({ minLength: 8, maxLength: 150 }),
+        hubRevision: t.Integer({ minimum: 1, maximum: 2_147_483_647 }),
+        expectedRemoteRevision: t.Optional(t.Nullable(t.String({ maxLength: 64 }))),
+        forceOverwrite: t.Optional(t.Boolean()),
+        title: t.String({ minLength: 1, maxLength: 500 }),
+        basePriceCents: t.Integer({ minimum: 0, maximum: 2_147_483_647 }),
+        description: t.Optional(t.Nullable(t.String({ maxLength: 4000 }))),
+        imageUrl: t.Optional(t.Nullable(t.String({ maxLength: 1000 }))),
+        variantGroup: t.Optional(t.Nullable(t.String({ maxLength: 120 }))),
+        variantLabel: t.Optional(t.Nullable(t.String({ maxLength: 120 }))),
+        status: t.Optional(t.Union([t.Literal('ACTIVE'), t.Literal('INACTIVE')])),
+        availableStockMirror: t.Optional(t.Nullable(t.Integer({ minimum: 0, maximum: 2_147_483_647 }))),
+      }, { additionalProperties: false }),
+    })
     .get('/api/v1/erp/orders', () => ({
       data: [...receipts.values()].map(entry => entry.summary),
       adjustments: [...adjustments.entries()].map(([movementId, item]) => ({ movementId, ...item })),
@@ -284,7 +420,7 @@ export function createMockErp(options: MockErpOptions) {
           digest: t.String({ pattern: '^[0-9a-f]{64}$' }),
           protocoloErp: t.String({ pattern: '^FAT-[A-Za-z0-9-]{1,200}$' }),
           origemCanal: t.String({ minLength: 1 }),
-          ufEntrega: t.String({ pattern: '^[A-Z]{2}$' }),
+          ufEntrega: t.Union([t.String({ pattern: '^[A-Z]{2}$' }),t.Null()]),
           valorTotal: t.Number({ minimum: 0 }),
           itens: t.Array(t.Object({
             codigo_sku: t.String({ minLength: 1, maxLength: 100 }),

@@ -2,6 +2,8 @@ import { assertWorkspaceNotReconciling, requireDestination, requireWorkspace, ty
 import type { CanonicalProduct, CanonicalStockMovement, ProductStatus } from '@omnihub/canonical-ir';
 import {
   canonicalOrders,
+  catalogDestinationConfigs,
+  catalogSyncOperations,
   inventoryLedger,
   products,
   spokeMappings,
@@ -10,6 +12,7 @@ import {
 } from '@omnihub/database';
 import { and, asc, desc, eq, inArray, or, sql, type SQL } from 'drizzle-orm';
 import { HubError } from '../errors';
+import { enqueueCatalogSyncIntentsInTx } from './catalog-sync.service';
 import { inTransaction, sqlState, type Transaction } from './transaction';
 
 const MAX_INTEGER = 2_147_483_647;
@@ -443,7 +446,7 @@ export class InventoryService {
   }
 
   /** Atualiza metadados com controle otimista de revisão; nunca altera físico ou reservado. */
-  async updateProduct(productId: string, input: UpdateProductInput): Promise<InventoryProduct> {
+  async updateProduct(productId: string, input: UpdateProductInput, actorUserId: string | null = null): Promise<InventoryProduct> {
     if (!UUID_PATTERN.test(productId)) throw new HubError(422, 'INVALID_PRODUCT_ID', 'Identificador de produto inválido.');
     assertRevision(input.expectedRevision);
 
@@ -535,6 +538,24 @@ export class InventoryService {
         if (!updated) {
           throw new HubError(409, 'CATALOG_REVISION_CONFLICT', 'Conflito concorrente ao atualizar o produto.');
         }
+
+        const catalogFieldsChanged =
+          updated.title !== current.title ||
+          updated.basePriceCents !== current.basePriceCents ||
+          updated.description !== current.description ||
+          updated.imageUrl !== current.imageUrl ||
+          updated.status !== current.status;
+        const availableStockChanged =
+          updated.safetyStock !== current.safetyStock ||
+          (current.status === 'DRAFT' && updated.status === 'ACTIVE');
+
+        await enqueueCatalogSyncIntentsInTx(tx, {
+          workspaceId: this.context.workspaceId,
+          product: updated,
+          actorUserId,
+          catalogFieldsChanged,
+          availableStockChanged,
+        });
 
         const counts = await loadMappingCounts(tx, this.context.workspaceId, [updated.id]);
         return mapProduct(updated, counts.get(updated.id));
@@ -639,6 +660,14 @@ export class InventoryService {
         }).returning();
         if (!movement) throw new Error('Movimentação manual não retornada.');
 
+        await enqueueCatalogSyncIntentsInTx(tx, {
+          workspaceId: this.context.workspaceId,
+          product: updated,
+          actorUserId,
+          catalogFieldsChanged: false,
+          availableStockChanged: true,
+        });
+
         const counts = await loadMappingCounts(tx, this.context.workspaceId, [updated.id]);
         return {
           product: mapProduct(updated, counts.get(updated.id)),
@@ -718,6 +747,28 @@ export class InventoryService {
           updatedAt: sql`now()`,
         }).where(and(eq(spokeMappings.workspaceId, this.context.workspaceId), inArray(spokeMappings.id, activeSyncIds)));
       }
+
+      await tx.update(catalogDestinationConfigs).set({
+        autoSyncCatalog: 'N',
+        autoSyncStock: 'N',
+        updatedAt: sql`now()`,
+      }).where(and(
+        eq(catalogDestinationConfigs.workspaceId, this.context.workspaceId),
+        eq(catalogDestinationConfigs.productId, productId),
+      ));
+
+      await tx.update(catalogSyncOperations).set({
+        status: 'SUPERSEDED',
+        safeAction: 'NONE',
+        errorCode: 'PRODUCT_ARCHIVED',
+        errorMessage: 'Saída pendente cancelada porque o produto foi arquivado.',
+        finishedAt: sql`now()`,
+        updatedAt: sql`now()`,
+      }).where(and(
+        eq(catalogSyncOperations.workspaceId, this.context.workspaceId),
+        eq(catalogSyncOperations.productId, productId),
+        eq(catalogSyncOperations.status, 'QUEUED'),
+      ));
 
       const [archived] = await tx.update(products).set({
         status: 'ARCHIVED' as ProductStatus,

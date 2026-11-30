@@ -20,9 +20,10 @@ export interface CanonicalOrderItem {
 
 export interface CanonicalCustomer {
   readonly externalCustomerId: string;
-  readonly documentNumber: string;
+  readonly documentNumber: string | null;
   readonly name: string;
-  readonly email: string;
+  readonly email: string | null;
+  readonly unavailableData?: { readonly documentNumber?: 'NOT_PROVIDED' | 'ACCESS_DENIED'; readonly email?: 'NOT_PROVIDED' | 'ACCESS_DENIED' };
   readonly phone?: string;
 }
 
@@ -44,6 +45,6 @@ export interface CanonicalOrder {
   readonly status: CanonicalOrderStatus;
   readonly totalAmountCents: number;
   readonly customer: CanonicalCustomer;
-  readonly shippingAddress: CanonicalShippingAddress;
+  readonly shippingAddress: CanonicalShippingAddress | { readonly kind: 'ARRANGED'; readonly reason: 'NO_SHIPPING' };
   readonly items: readonly CanonicalOrderItem[];
 }

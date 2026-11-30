@@ -82,4 +82,95 @@ describe('TASK-020 — API de catálogo mínimo do Mock ERP', () => {
     expect(listMatch.paging.total).toBe(1);
     expect(listMatch.data[0]?.warehouseStock).toBe(20);
   });
+
+  test('TASK-021: PUT /api/v1/erp/catalog/:sku é separado de pedidos/estoque físico, idempotente, monotônico e detecta conflito sem emitir ERP_SYNC', async () => {
+    const webhookCalls: string[] = [];
+    const app = createMockErp({
+      adminToken,
+      webhookSecret,
+      hubWebhookUrl: 'http://hub.internal/api/webhooks/erp-stock/dest-21',
+      warehouse: new Map([['SKU-PUB-21', 12]]),
+      catalog: [],
+      chaos: { minMs: 0, maxMs: 0, failureRate: 0, sequence: [] },
+      transport: async (input) => {
+        webhookCalls.push(String(input));
+        return Response.json({ accepted: true });
+      },
+    });
+
+    // 1) Criação idempotente de cadastro via PUT dedicado (não altera warehouse=12 nem emite webhook ERP_SYNC)
+    const put1 = await app.handle(new Request('http://mock.local/api/v1/erp/catalog/SKU-PUB-21', {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotencyKey: 'idem-erp-pub-001',
+        hubRevision: 2,
+        title: 'Monitor 27 4K',
+        basePriceCents: 189900,
+        availableStockMirror: 10,
+      }),
+    }));
+    expect(put1.status).toBe(201);
+    const created = await put1.json() as { id: string; revision: number; remoteRevision: string; warehouseStock: number; hubAvailableMirror: number; idempotent: boolean };
+    expect(created.id).toBe('ERP-SKU-PUB-21');
+    expect(created.warehouseStock).toBe(12); // Estoque físico preservado!
+    expect(created.hubAvailableMirror).toBe(10);
+    expect(created.idempotent).toBe(false);
+    expect(webhookCalls.length).toBe(0);
+
+    // 2) Reenvio com mesma idempotencyKey retorna 200 idempotent=true sem incrementar revisão
+    const putDup = await app.handle(new Request('http://mock.local/api/v1/erp/catalog/SKU-PUB-21', {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotencyKey: 'idem-erp-pub-001',
+        hubRevision: 2,
+        title: 'Monitor 27 4K',
+        basePriceCents: 189900,
+      }),
+    }));
+    expect(putDup.status).toBe(200);
+    const dupBody = await putDup.json() as { revision: number; idempotent: boolean };
+    expect(dupBody.revision).toBe(created.revision);
+    expect(dupBody.idempotent).toBe(true);
+
+    // 3) Revisão antiga do Hub (hubRevision=1 < 2) é rejeitada com 409 STALE_HUB_REVISION
+    const putStale = await app.handle(new Request('http://mock.local/api/v1/erp/catalog/SKU-PUB-21', {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotencyKey: 'idem-erp-pub-stale',
+        hubRevision: 1,
+        title: 'Revisão Obsoleta',
+        basePriceCents: 10000,
+      }),
+    }));
+    expect(putStale.status).toBe(409);
+    expect((await putStale.json() as { error: { code: string } }).error.code).toBe('STALE_HUB_REVISION');
+
+    // 4) Alteração externa direta no ERP gera 409 ERP_REMOTE_CONFLICT quando expectedRemoteRevision diverge
+    await app.handle(new Request('http://mock.local/api/v1/erp/catalog', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku: 'SKU-PUB-21',
+        title: 'Monitor Editado Externamente no ERP',
+        basePriceCents: 199900,
+      }),
+    }));
+    const putConflict = await app.handle(new Request('http://mock.local/api/v1/erp/catalog/SKU-PUB-21', {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotencyKey: 'idem-erp-pub-conflict',
+        hubRevision: 3,
+        expectedRemoteRevision: created.remoteRevision,
+        title: 'Monitor 27 4K v3',
+        basePriceCents: 185000,
+      }),
+    }));
+    expect(putConflict.status).toBe(409);
+    expect((await putConflict.json() as { error: { code: string } }).error.code).toBe('ERP_REMOTE_CONFLICT');
+    expect(webhookCalls.length).toBe(0);
+  });
 });

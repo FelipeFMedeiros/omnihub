@@ -12,6 +12,7 @@ import { ConnectionCredentialStore } from '../services/connection-credentials';
 import { ConnectionsService } from '../services/connections.service';
 import { ConnectionRuntime } from '../services/connection-runtime';
 import { ManagedMockErpPool } from '../services/managed-mock-erp.service';
+import type { CatalogSyncService } from '../services/catalog-sync.service';
 
 export interface ErpTargetBinding extends DispatchOptions {
   readonly workspaceId: string;
@@ -29,6 +30,7 @@ export interface PipelineRuntime {
   smoke?: (externalOrderId?: string) => ReturnType<MeliGateway['smoke']>;
   connectionRuntime?: ConnectionRuntime;
   managedMockErp?: ManagedMockErpPool;
+  catalogSync?: CatalogSyncService;
 }
 export function validateTargetBindings(targets: readonly ErpTargetBinding[], allowedOrigins?: string) {
   const destinations = new Set<string>(), urls = new Set<string>(), secrets = new Set<string>();
@@ -75,7 +77,7 @@ export async function createRuntime(db: Database, env: NodeJS.ProcessEnv = proce
       const redirect = new URL(env.MELI_REDIRECT_URI!);
       if (redirect.protocol !== 'https:' || redirect.pathname !== '/api/oauth/meli/callback' || redirect.search || redirect.hash || redirect.username || redirect.password) throw new Error('Exact registered HTTPS callback required');
       const returnUrl = new URL('/connections', env.PUBLIC_DASHBOARD_URL!).toString();
-      store = new ConnectionCredentialStore(db, await CredentialCipher.fromFile(env.CONNECTION_KEYS_FILE), { clientId: env.MELI_APP_ID!, clientSecret: env.MELI_CLIENT_SECRET!, redirectUri: env.MELI_REDIRECT_URI!, publicHubUrl: env.PUBLIC_HUB_URL!, returnUrl });
+      store = new ConnectionCredentialStore(db, await CredentialCipher.fromFile(env.CONNECTION_KEYS_FILE), { clientId: env.MELI_APP_ID!, clientSecret: env.MELI_CLIENT_SECRET!, redirectUri: env.MELI_REDIRECT_URI!, publicHubUrl: env.PUBLIC_HUB_URL!, returnUrl, allowRestrictedOrderData: true });
     }
     const pipelines: CompilerPipeline[] = [];
     runtime.pipelines = pipelines;

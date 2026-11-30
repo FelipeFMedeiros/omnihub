@@ -1,13 +1,21 @@
 import type {
   CanonicalProduct,
   CanonicalStockMovement,
+  CatalogChannelMetadata,
+  CatalogChannelOverrides,
+  CatalogDestinationCapabilities,
+  CatalogDestinationKind,
   CatalogImportConflictCode,
   CatalogImportItemOutcome,
   CatalogImportJobMode,
   CatalogImportJobStatus,
   CatalogImportPlanAction,
   CatalogProvenanceSource,
+  CatalogSyncOperationType,
+  CatalogSyncSafeAction,
+  CatalogSyncStatus,
   ExternalCatalogItem,
+  ExternalCatalogItemStatus,
   ExternalCatalogSourceKind,
   ExternalCatalogStockSemantics,
   PrimaryReferenceKind,
@@ -194,14 +202,141 @@ export interface CatalogImportJob {
   items?: CatalogImportJobItem[];
 }
 export type {
+  CatalogChannelMetadata,
+  CatalogChannelOverrides,
+  CatalogDestinationCapabilities,
+  CatalogDestinationKind,
   CatalogImportConflictCode,
   CatalogImportItemOutcome,
   CatalogImportJobMode,
   CatalogImportJobStatus,
   CatalogImportPlanAction,
+  CatalogSyncOperationType,
+  CatalogSyncSafeAction,
+  CatalogSyncStatus,
+  ExternalCatalogItemStatus,
   ExternalCatalogSourceKind,
   ExternalCatalogStockSemantics,
 };
+export interface CatalogSyncOperation {
+  id: string;
+  idempotencyKey: string;
+  productId: string;
+  destinationKind: CatalogDestinationKind;
+  destinationId: string;
+  destinationName: string;
+  operationType: CatalogSyncOperationType;
+  productRevision: number;
+  status: CatalogSyncStatus;
+  safeAction: CatalogSyncSafeAction;
+  externalItemId: string | null;
+  externalVariantId: string;
+  correlationId: string;
+  attempts: number;
+  errorCode: string | null;
+  errorMessage: string | null;
+  resultSnapshot: Record<string, unknown> | null;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+}
+export interface ProductDestinationBinding {
+  destinationKind: CatalogDestinationKind;
+  destinationId: string;
+  destinationName: string;
+  platform: string | null;
+  transportMode: string | null;
+  providerKind: 'OPERATOR_EXTERNAL' | 'MANAGED_MOCK_TEMPLATE' | null;
+  destinationState: 'ACTIVE' | 'DISABLED';
+  capabilities: CatalogDestinationCapabilities;
+  linked: boolean;
+  mappingId: string | null;
+  externalItemId: string | null;
+  externalVariantId: string;
+  externalStatus: ExternalCatalogItemStatus | null;
+  autoSyncCatalog: boolean;
+  autoSyncStock: boolean;
+  consentRecordedAt: string | null;
+  overrides: CatalogChannelOverrides;
+  channelMetadata: CatalogChannelMetadata;
+  lastPublishedProductRevision: number | null;
+  lastKnownRemoteRevision: string | null;
+  lastOperationId: string | null;
+  lastOperationStatus: CatalogSyncStatus | null;
+  lastSafeAction: CatalogSyncSafeAction;
+  lastSyncedAt: string | null;
+  lastErrorCode: string | null;
+  lastErrorMessage: string | null;
+  outOfDate: boolean;
+}
+export interface ProductDestinationsResponse {
+  product: {
+    id: string;
+    sku: string;
+    title: string;
+    status: ProductStatus;
+    basePriceCents: number;
+    availableStock: number;
+    revision: number;
+  };
+  destinations: ProductDestinationBinding[];
+  recentOperations: CatalogSyncOperation[];
+}
+export interface PublishDestinationsResponse {
+  productId: string;
+  productRevision: number;
+  summary: {
+    applied: number;
+    pending: number;
+    requiresData: number;
+    unsupported: number;
+    conflict: number;
+    uncertain: number;
+    failed: number;
+  };
+  operations: CatalogSyncOperation[];
+}
+export interface MeliCategoryPredictionView {
+  categoryId: string;
+  categoryName: string;
+  domainId: string | null;
+  domainName: string | null;
+}
+export interface MeliCategoryAttributeView {
+  id: string;
+  name: string;
+  valueType: string;
+  allowedValues: string[];
+}
+export interface MeliCategoryInspectionView {
+  categoryId: string;
+  name: string;
+  listingAllowed: boolean;
+  buyingModes: string[];
+  shippingModes: string[];
+  minimumPrice: number | null;
+  maximumPrice: number | null;
+  requiredAttributes: MeliCategoryAttributeView[];
+  conditionalRequiredAttributes: MeliCategoryAttributeView[];
+  maxPicturesPerItem: number;
+  maxTitleLength: number;
+  itemConditions: string[];
+  catalogDomain: string | null;
+}
+export interface MeliSellerCapabilitiesView {
+  connectionId: string;
+  transportMode: string;
+  recommendedTitleField: 'title' | 'family_name';
+  requiresSafeTestTitle: boolean;
+  seller: {
+    id: string;
+    siteId: string;
+    isTestUser: boolean;
+    userProductSeller: boolean;
+    scalableStock: boolean;
+    capabilityTags: string[];
+  };
+}
 export interface Attempt { attemptId: string; status: string; expiresAt: string }
 export interface Mapping {
   id: string; workspaceId: string; connectionId: string; productId: string; marketplace: string;

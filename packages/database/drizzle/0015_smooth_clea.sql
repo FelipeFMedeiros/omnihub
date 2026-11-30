@@ -1,0 +1,5 @@
+ALTER TABLE "catalog_destination_configs" ADD COLUMN "pending_catalog_revision" integer;--> statement-breakpoint
+ALTER TABLE "catalog_destination_configs" ADD COLUMN "pending_stock_revision" integer;--> statement-breakpoint
+CREATE UNIQUE INDEX "catalog_sync_ops_conn_processing_unique" ON "catalog_sync_operations" USING btree ("workspace_id","product_id","connection_id") WHERE "catalog_sync_operations"."status" = 'PROCESSING' AND "catalog_sync_operations"."connection_id" IS NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX "catalog_sync_ops_erp_processing_unique" ON "catalog_sync_operations" USING btree ("workspace_id","product_id","erp_destination_id") WHERE "catalog_sync_operations"."status" = 'PROCESSING' AND "catalog_sync_operations"."erp_destination_id" IS NOT NULL;--> statement-breakpoint
+ALTER TABLE "catalog_destination_configs" ADD CONSTRAINT "catalog_dest_cfg_pending_revs" CHECK (("catalog_destination_configs"."pending_catalog_revision" IS NULL OR "catalog_destination_configs"."pending_catalog_revision" >= 1) AND ("catalog_destination_configs"."pending_stock_revision" IS NULL OR "catalog_destination_configs"."pending_stock_revision" >= 1));

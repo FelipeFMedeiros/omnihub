@@ -93,7 +93,7 @@ function buildHeaders(adminToken: string, hasJsonBody = false): Record<string, s
 async function callErpJson<T>(
   target: ErpTargetBinding,
   path: string,
-  init: { method?: 'GET' | 'POST'; body?: unknown; timeoutMs?: number } = {},
+  init: { method?: 'GET' | 'POST' | 'PUT'; body?: unknown; timeoutMs?: number; allowStatuses?: readonly number[] } = {},
 ): Promise<{ status: number; data: T }> {
   const method = init.method ?? 'GET';
   const hasBody = init.body !== undefined;
@@ -119,7 +119,7 @@ async function callErpJson<T>(
       parsed = null;
     }
   }
-  if (!response.ok) {
+  if (!response.ok && !(init.allowStatuses?.includes(response.status))) {
     const remoteCode =
       parsed && typeof parsed === 'object' && 'error' in parsed && parsed.error && typeof parsed.error === 'object' && 'code' in parsed.error && typeof parsed.error.code === 'string'
         ? parsed.error.code
@@ -503,5 +503,105 @@ export class ManagedMockErpPool {
       },
     });
     return { created: res.status === 201, item: res.data };
+  }
+
+  async getErpCatalogItemBySku(
+    context: WorkspaceContext,
+    destinationId: string,
+    sku: string,
+  ): Promise<(MockErpCatalogEntry & { readonly remoteRevision: string }) | null> {
+    const { target } = await this.resolveTarget(context, destinationId);
+    const trimmed = sku.trim();
+    if (!trimmed) return null;
+    const res = await callErpJson<MockErpCatalogEntry & { readonly remoteRevision: string }>(
+      target,
+      `/api/v1/erp/catalog/${encodeURIComponent(trimmed)}`,
+      { method: 'GET', allowStatuses: [404] },
+    );
+    if (res.status === 404) return null;
+    return res.data;
+  }
+
+  async publishErpCatalogItem(
+    context: WorkspaceContext,
+    destinationId: string,
+    input: {
+      readonly sku: string;
+      readonly idempotencyKey: string;
+      readonly hubRevision: number;
+      readonly expectedRemoteRevision?: string | null;
+      readonly forceOverwrite?: boolean;
+      readonly title: string;
+      readonly basePriceCents: number;
+      readonly description?: string | null;
+      readonly imageUrl?: string | null;
+      readonly variantGroup?: string | null;
+      readonly variantLabel?: string | null;
+      readonly status?: 'ACTIVE' | 'INACTIVE';
+      readonly availableStockMirror?: number | null;
+    },
+  ): Promise<
+    | {
+        readonly outcome: 'APPLIED';
+        readonly created: boolean;
+        readonly idempotent: boolean;
+        readonly item: MockErpCatalogEntry;
+        readonly remoteRevision: string;
+      }
+    | {
+        readonly outcome: 'CONFLICT';
+        readonly currentRemoteRevision: string;
+        readonly currentItem: MockErpCatalogEntry | null;
+      }
+    | {
+        readonly outcome: 'STALE_REVISION';
+      }
+  > {
+    const { target } = await this.resolveTarget(context, destinationId);
+    const sku = input.sku.trim();
+    const res = await callErpJson<
+      (MockErpCatalogEntry & { readonly remoteRevision?: string; readonly idempotent?: boolean }) |
+      { readonly error?: { readonly code?: string }; readonly currentRemoteRevision?: string; readonly currentItem?: MockErpCatalogEntry }
+    >(
+      target,
+      `/api/v1/erp/catalog/${encodeURIComponent(sku)}`,
+      {
+        method: 'PUT',
+        allowStatuses: [409],
+        body: {
+          idempotencyKey: input.idempotencyKey,
+          hubRevision: input.hubRevision,
+          ...(input.expectedRemoteRevision ? { expectedRemoteRevision: input.expectedRemoteRevision } : {}),
+          ...(input.forceOverwrite ? { forceOverwrite: true } : {}),
+          title: input.title,
+          basePriceCents: input.basePriceCents,
+          description: input.description ?? null,
+          imageUrl: input.imageUrl ?? null,
+          variantGroup: input.variantGroup ?? null,
+          variantLabel: input.variantLabel ?? null,
+          status: input.status ?? 'ACTIVE',
+          ...(input.availableStockMirror !== undefined ? { availableStockMirror: input.availableStockMirror } : {}),
+        },
+      },
+    );
+    if (res.status === 409) {
+      const conflictData = res.data as { error?: { code?: string }; currentRemoteRevision?: string; currentItem?: MockErpCatalogEntry };
+      if (conflictData.error?.code === 'STALE_HUB_REVISION') {
+        return { outcome: 'STALE_REVISION' };
+      }
+      return {
+        outcome: 'CONFLICT',
+        currentRemoteRevision: conflictData.currentRemoteRevision ?? '',
+        currentItem: conflictData.currentItem ?? null,
+      };
+    }
+    const applied = res.data as MockErpCatalogEntry & { readonly remoteRevision?: string; readonly idempotent?: boolean };
+    return {
+      outcome: 'APPLIED',
+      created: res.status === 201,
+      idempotent: applied.idempotent === true,
+      item: applied,
+      remoteRevision: applied.remoteRevision ?? '',
+    };
   }
 }

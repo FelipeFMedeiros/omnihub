@@ -20,6 +20,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Send,
   Shield,
   ShieldCheck,
   Star,
@@ -32,6 +33,7 @@ import type { Connection, Mapping, Movement, Page, Product, ProductStatus, Works
 import { Badge, currency, dateTime, label, modeLabel, MutationDialog, number, Pager, PageTitle, QueryState, Refresh, type Mutation } from '../components/shared';
 import { ProductFormDialog } from '../components/ProductFormDialog';
 import { CatalogImportPanel } from '../components/CatalogImportPanel';
+import { ProductDestinationsPanel } from '../components/ProductDestinationsPanel';
 
 export function pageOffset(value: string | null) {
   const n = Number(value);
@@ -86,6 +88,7 @@ export function InventoryControl() {
   const [mutation, setMutation] = useState<Mutation | null>(null);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<Product | null>(null);
+  const [publishing, setPublishing] = useState(false);
   const importSourceParam = params.get('importSource');
   const [importing, setImporting] = useState(Boolean(importSourceParam));
   const detailRef = useRef<HTMLElement | null>(null);
@@ -581,7 +584,7 @@ export function InventoryControl() {
                     {selected.description && <p className="product-description">{selected.description}</p>}
                     {selected.mappingsCount > 0 && (
                       <p className="oh-hint">
-                        A situação acima refere-se ao catálogo no Hub; o status de moderação ou pausa no marketplace é consultado em <strong>Importar catálogo</strong> (edição e reativação remota entram na TASK-021).
+                        A situação acima refere-se ao catálogo no Hub; acompanhe publicação, overrides por canal, conflitos e sincronização remota em <strong>Destinos e sincronização</strong> abaixo.
                       </p>
                     )}
                   </div>
@@ -635,6 +638,9 @@ export function InventoryControl() {
                 <div className="actions detail-action-bar">
                   {selected.status !== 'ARCHIVED' ? (
                     <>
+                      <Button onClick={() => setPublishing(true)}>
+                        <Send size={16} aria-hidden="true" />Publicar em…
+                      </Button>
                       <Button variant="secondary" onClick={() => setEditing(selected)}>
                         <Pencil size={16} aria-hidden="true" />Editar produto
                       </Button>
@@ -665,6 +671,16 @@ export function InventoryControl() {
                     </Button>
                   )}
                 </div>
+
+                <hr className="workspace-divider-line" />
+
+                <ProductDestinationsPanel
+                  key={selected.id}
+                  product={selected}
+                  publishOpen={publishing}
+                  onPublishOpenChange={setPublishing}
+                  onChanged={reloadAll}
+                />
               </>
             ) : (
               <p className="muted">

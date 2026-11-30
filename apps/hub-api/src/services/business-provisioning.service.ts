@@ -419,7 +419,7 @@ export interface ErpReconciliationReceipt {
   readonly digest: string;
   readonly protocoloErp: string;
   readonly origemCanal: string;
-  readonly ufEntrega: string;
+  readonly ufEntrega: string | null;
   readonly valorTotal: number;
   readonly itens: readonly { codigo_sku: string; quantidade: number; preco_unitario: number }[];
   readonly confirmedAt: string;
